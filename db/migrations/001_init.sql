@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS filings (
     cik              TEXT NOT NULL,             -- registrant
     filed_at         DATE NOT NULL,
     taxonomy         TEXT NOT NULL,             -- 'rr' or 'oef'
-    data_release     TEXT NOT NULL,             -- e.g. '2026_10'
+    data_release     TEXT NOT NULL,             -- zip name without .zip, e.g. '2026q2_rr1'
     is_current       BOOLEAN NOT NULL DEFAULT TRUE
 );
 
