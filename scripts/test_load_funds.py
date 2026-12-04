@@ -378,7 +378,7 @@ def test_load_is_idempotent_and_facts_cite_the_filing(tmp_path):
             "funds": 1,
             "share_classes": 1,
             "filings": 1,
-            "facts": 12,
+            "facts": 13,
             "passages": 2,
         }
         cited = conn.execute(
