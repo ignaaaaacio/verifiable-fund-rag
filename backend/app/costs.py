@@ -8,13 +8,15 @@ redemption column only when no front-end charge is filed.
 
 A fee waiver uses the net ratio until FeeWaiverOrReimbursementOverAssetsDateOfTermination,
 counted from the filing's effective date, and the gross ratio after that. With a
-waiver and no date, the net ratio applies to year 1 only. Every Class C share
-whose series has a loaded Class A uses the C ratio for years 1–8 and that
-Class A ratio for years 9–10.
+waiver and no date, the net ratio applies to year 1 only. A Class C share uses its own ratio until the conversion period the filing states,
+then the same series' Class A ratio. A filing that says the shares do not convert
+stays on the C ratio. When the filing states no period, the check assumes conversion
+after 8 years and marks that assumption.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
@@ -36,6 +38,35 @@ WAIVER = "FeeWaiverOrReimbursementOverAssets"
 WAIVER_DATE = "FeeWaiverOrReimbursementOverAssetsDateOfTermination"
 BREAKPOINT = "ExpenseBreakpointMinimumInvestmentRequiredAmount"
 CONVERTS_TO_A = "converts to A after 8 years"
+_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+    "eighteen": 18, "twenty-four": 24, "thirty-six": 36, "forty-eight": 48,
+    "sixty": 60, "eighty-four": 84, "ninety-six": 96,
+}
+_NOT_CONVERT = re.compile(
+    r"\b(?:do|does|did|will|would)\s+not\s+convert|\bnot\s+convert\b|\bnever\s+convert",
+    re.IGNORECASE,
+)
+_CONVERT = re.compile(r"\bconvert(?:s|ed|ing|sion)?\b", re.IGNORECASE)
+_CLASS_A = re.compile(r"class\s+a\b", re.IGNORECASE)
+_PERIOD = re.compile(
+    r"(?:after\s+)?(?P<num>\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"eighteen|twenty-four|thirty-six|forty-eight|sixty|eighty-four|ninety-six)"
+    r"\s*(?P<unit>years?|months?)(?:\s+after)?",
+    re.IGNORECASE,
+)
+_TOTAL_GROSS = re.compile(
+    r"total annual fund operating expenses(?!\s+after\b)\s*((?:(?:\d+\.\d+)\s*%?\s*)+)",
+    re.IGNORECASE,
+)
+_TOTAL_NET = re.compile(
+    r"total annual fund operating expenses after fee waiver(?:\s+and/or expense reimbursement)?"
+    r"\s*((?:(?:\d+\.\d+)\s*%?\s*)+)",
+    re.IGNORECASE,
+)
+_NUMBER_TOKEN = re.compile(r"\d+\.\d+\s*%?")
+_CLASS_LABEL = re.compile(r"class\s+[A-Za-z0-9-]+", re.IGNORECASE)
 EXAMPLE_TAGS = {
     1: "ExpenseExampleYear01",
     3: "ExpenseExampleYear03",
@@ -118,6 +149,12 @@ class ExampleCheck:
     class_type: str | None = None
     cause: str = ""
     within_without_conversion: bool | None = None
+    conversion_kind: str = ""
+    source: str = ""
+    ratios_used: tuple[Decimal, ...] = ()
+    waiver_end: date | None = None
+    effective_date: date | None = None
+    effective_from_filing_date: bool = False
 
     @property
     def worst(self) -> Decimal | None:
@@ -265,20 +302,131 @@ def dcml_is_finer_than_four(dcml: int | None) -> bool:
     return 4 < number < 32767
 
 
+@dataclass(frozen=True)
+class ConversionTerm:
+    """A conversion period stated in one piece of filing text."""
+
+    converts: bool
+    after_years: Decimal | None = None
+
+
+def parse_conversion(text: str) -> ConversionTerm | None:
+    """Read a conversion period from one footnote or sentence.
+
+    ``None`` means this text does not state a share-class conversion.
+    ``converts`` is false when the filing says the shares do not convert.
+    ``after_years`` is how long the Class C ratio applies before Class A.
+    """
+    if _NOT_CONVERT.search(text):
+        return ConversionTerm(False, None)
+    matches = list(_PERIOD.finditer(text))
+    if not matches:
+        return None
+    anchors = [match.start() for match in _CONVERT.finditer(text)]
+    if anchors:
+        chosen = min(matches, key=lambda match: min(abs(match.start() - anchor) for anchor in anchors))
+    else:
+        chosen = matches[0]
+    number = _WORDS.get(chosen.group("num").lower(), None)
+    if number is None:
+        number = int(chosen.group("num"))
+    if chosen.group("unit").lower().startswith("month"):
+        return ConversionTerm(True, Decimal(number) / Decimal(12))
+    return ConversionTerm(True, Decimal(number))
+
+
+def mentions_conversion_to_class_a(text: str) -> bool:
+    """True when this text is about shares converting to Class A, not convertible securities."""
+    return _CONVERT.search(text) is not None and _CLASS_A.search(text) is not None
+
+
+def choose_conversion(texts: list[str]) -> ConversionTerm | None:
+    """Footnotes first, then other sentences. An explicit refusal wins."""
+    found: ConversionTerm | None = None
+    for text in texts:
+        term = parse_conversion(text)
+        if term is None:
+            continue
+        if not term.converts:
+            return term
+        if found is None:
+            found = term
+    return found
+
+
+def _decimal_places(value: Decimal) -> int:
+    exponent = value.as_tuple().exponent
+    if not isinstance(exponent, int):
+        return 0
+    return max(0, -exponent)
+
+
+def rounds_to_stored(finer: Decimal, stored: Decimal) -> bool:
+    """True when ``finer`` has more decimals than ``stored`` and rounds back to it."""
+    places = _decimal_places(stored)
+    if _decimal_places(finer) <= places:
+        return False
+    quantum = Decimal(1).scaleb(-places)
+    return finer.quantize(quantum, rounding=ROUND_HALF_UP) == stored
+
+
+def _percent_ratios(blob: str) -> list[Decimal]:
+    """Percents on a fee-table row, kept precise enough that 0.580% is finer than 0.58%."""
+    ratios = []
+    for token in _NUMBER_TOKEN.findall(blob):
+        raw = token.replace("%", "").strip()
+        places = len(raw.split(".", 1)[1]) + 2
+        ratio = (Decimal(raw) / Decimal(100)).quantize(Decimal(1).scaleb(-places))
+        ratios.append(ratio)
+    return ratios
+
+
+def _column_index(header: str, class_name: str | None, count: int) -> int | None:
+    if count == 1:
+        return 0
+    if not class_name or count == 0:
+        return None
+    labels = _CLASS_LABEL.findall(header)
+    for index, label in enumerate(labels):
+        if re.search(rf"\b{re.escape(label)}\b", class_name, re.IGNORECASE) and index < count:
+            return index
+    return None
+
+
+def fee_table_ratios(text: str, class_name: str | None) -> tuple[Decimal | None, Decimal | None]:
+    """Gross and net total-annual ratios for one class, from a fee-table text block."""
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    gross_match = _TOTAL_GROSS.search(text)
+    net_match = _TOTAL_NET.search(text)
+    if gross_match is None and net_match is None:
+        return None, None
+    gross_values = _percent_ratios(gross_match.group(1)) if gross_match else []
+    net_values = _percent_ratios(net_match.group(1)) if net_match else []
+    header = text[: gross_match.start()] if gross_match else text[: net_match.start()]
+    count = max(len(gross_values), len(net_values))
+    index = _column_index(header, class_name, count if gross_values or net_values else 0)
+    if index is None:
+        return None, None
+    gross = gross_values[index] if index < len(gross_values) else None
+    net = net_values[index] if index < len(net_values) else None
+    return gross, net
+
+
 def ratio_schedule(
     gross: Decimal,
     net: Decimal | None,
     waiver: bool,
     effective: date | None,
     termination: date | None,
-    converts: bool,
+    convert_after: Decimal | None,
     class_a_ratio: Decimal | None,
     years: int = 10,
 ) -> list[Decimal]:
-    """One expense ratio per example year."""
+    """One expense ratio per example year. Class A starts once ``convert_after`` years have passed."""
     ratios = []
     for year in range(1, years + 1):
-        if converts and year > 8 and class_a_ratio is not None:
+        if convert_after is not None and class_a_ratio is not None and Decimal(year) > convert_after:
             ratios.append(class_a_ratio)
             continue
         ratios.append(_ratio_for_year(year, gross, net, waiver, effective, termination))
@@ -309,7 +457,12 @@ def _within(diffs: list[HorizonDiff]) -> bool:
     return bool(diffs) and all(abs(row.difference) <= 1 for row in diffs)
 
 
-def expense_example_check(class_id: str, conn: Connection) -> ExampleCheck:
+def expense_example_check(
+    class_id: str,
+    conn: Connection,
+    conversion_texts: list[str] | None = None,
+    ratio_overrides: dict[str, tuple[Decimal | None, Decimal | None]] | None = None,
+) -> ExampleCheck:
     """Recompute the filed 1/3/5/10-year example and report the dollar difference."""
     rows = load_class_facts(conn, class_id)
     identity = _identity(conn, class_id, rows)
@@ -328,7 +481,10 @@ def expense_example_check(class_id: str, conn: Connection) -> ExampleCheck:
             class_id, ticker, fund_name, class_name, class_type,
             "the 1/3/5/10-year example is not all filed",
         )
-    plan = _plan(conn, class_id, rows, gross, class_type)
+    plan = _plan(
+        conn, class_id, rows, gross, class_type,
+        conversion_texts=conversion_texts, ratio_overrides=ratio_overrides,
+    )
     front = plan["front"]
     deferred = plan["deferred"]
     no_redemption_examples = _examples(rows, NO_REDEMPTION_TAGS)
@@ -337,14 +493,14 @@ def expense_example_check(class_id: str, conn: Connection) -> ExampleCheck:
     horizons = tuple(redemption + no_redemption)
     ok = _within(redemption) and all(abs(row.difference) <= 1 for row in no_redemption)
     without = None
-    if plan["converts"]:
+    if plan["convert_after"] is not None:
         plain = ratio_schedule(
-            Decimal(gross["value"]),
+            plan["gross_ratio"],
             plan["net_ratio"],
             plan["waiver"],
             plan["effective"],
             plan["termination"],
-            False,
+            None,
             None,
         )
         plain_redemption = _diffs(filed, plain, front, deferred, "redemption", True)
@@ -364,6 +520,12 @@ def expense_example_check(class_id: str, conn: Connection) -> ExampleCheck:
         class_type=class_type,
         cause=cause,
         within_without_conversion=without,
+        conversion_kind=plan["conversion_kind"],
+        source=plan["source"],
+        ratios_used=tuple(plan["ratios"]),
+        waiver_end=plan["termination"],
+        effective_date=plan["effective"],
+        effective_from_filing_date=plan["effective_from_filing_date"],
     )
 
 
@@ -384,45 +546,70 @@ def _identity(conn: Connection, class_id: str, rows: list[dict]) -> dict | None:
     return dict(located) if located is not None else None
 
 
-def _plan(conn: Connection, class_id: str, rows: list[dict], gross: dict, class_type: str | None) -> dict:
+def _plan(
+    conn: Connection,
+    class_id: str,
+    rows: list[dict],
+    gross: dict,
+    class_type: str | None,
+    conversion_texts: list[str] | None = None,
+    ratio_overrides: dict[str, tuple[Decimal | None, Decimal | None]] | None = None,
+) -> dict:
     front_row = front_load_fact(rows)
     front = Decimal(front_row["value"]) if front_row else Decimal(0)
     deferred_row = deferred_load_fact(rows)
     deferred = Decimal(deferred_row["value"]) if deferred_row else Decimal(0)
     net_row = _first(rows, NET)
     waiver_row = _first(rows, WAIVER)
-    gross_ratio = Decimal(gross["value"])
-    net_ratio = Decimal(net_row["value"]) if net_row is not None else None
-    waiver = _has_waiver(gross_ratio, net_ratio, waiver_row)
+    stored_gross = Decimal(gross["value"])
+    stored_net = Decimal(net_row["value"]) if net_row is not None else None
+    overrides = ratio_overrides or {}
+    waiver = _has_waiver(stored_gross, stored_net, waiver_row)
+    gross_ratio, net_ratio, source = _apply_fee_table(class_id, stored_gross, stored_net, overrides)
     if waiver and net_ratio is None and waiver_row is not None:
         net_ratio = gross_ratio + Decimal(waiver_row["value"])
     termination = _termination(rows, class_id)
-    effective = _as_date(gross.get("effective_date")) or _as_date(gross.get("filed_at"))
+    filed_effective = _as_date(gross.get("effective_date"))
+    effective = filed_effective or _as_date(gross.get("filed_at"))
+    from_filing = filed_effective is None and effective is not None
     note = ""
-    if waiver and termination is not None and gross.get("effective_date") is None and effective is not None:
+    if waiver and termination is not None and from_filing:
         note = "The filing has no effective date, so the waiver is counted from the filing date."
-    converts = False
+    term = choose_conversion(conversion_texts or [])
+    convert_after = None
     class_a_ratio = None
     class_a_dcml = None
+    class_a_replaced = False
+    kind = ""
     if (class_type or "").upper() == "C":
         found = _class_a_ratio(conn, gross["series_id"])
         if found is None:
+            kind = "no"
             note = f"{note} This series has no expense ratio for Class A.".strip()
+        elif term is not None and not term.converts:
+            kind = "no"
+        elif term is not None and term.after_years is not None:
+            kind = "stated"
+            convert_after = term.after_years
+            class_a_ratio, class_a_dcml, class_a_replaced = _class_a_value(found, overrides)
         else:
-            class_a_ratio, class_a_dcml = found
-            converts = True
-    ratios = ratio_schedule(gross_ratio, net_ratio, waiver, effective, termination, converts, class_a_ratio)
-    rounded = dcml_is_finer_than_four(gross.get("dcml")) or (
-        waiver and net_row is not None and dcml_is_finer_than_four(net_row.get("dcml"))
+            kind = "assumed"
+            convert_after = Decimal(8)
+            class_a_ratio, class_a_dcml, class_a_replaced = _class_a_value(found, overrides)
+        if class_a_replaced:
+            source = "fee table text"
+    ratios = ratio_schedule(
+        gross_ratio, net_ratio, waiver, effective, termination, convert_after, class_a_ratio
     )
-    if converts and dcml_is_finer_than_four(class_a_dcml):
-        rounded = True
-    if converts:
-        assumption = CONVERTS_TO_A
+    rounded = _still_rounded(gross, net_row, waiver, class_a_dcml, class_id, overrides, class_a_replaced, convert_after)
+    if kind in {"stated", "assumed"}:
+        assumption = _conversion_label(kind, convert_after)
     elif waiver and termination is not None and effective is not None:
         assumption = f"net until {termination.isoformat()}, gross after"
     elif waiver:
         assumption = "net for year 1 only"
+    elif kind == "no" and term is not None and not term.converts:
+        assumption = "does not convert"
     else:
         assumption = "gross expense ratio"
     return {
@@ -436,12 +623,16 @@ def _plan(conn: Connection, class_id: str, rows: list[dict], gross: dict, class_
         "waiver_row": waiver_row,
         "front_row": front_row,
         "deferred_row": deferred_row,
-        "converts": converts,
+        "convert_after": convert_after,
+        "conversion_kind": kind,
+        "gross_ratio": gross_ratio,
         "net_ratio": net_ratio,
         "waiver": waiver,
         "effective": effective,
+        "effective_from_filing_date": from_filing,
         "termination": termination,
         "rounded": rounded,
+        "source": source,
     }
 
 
@@ -478,11 +669,79 @@ def _as_date(value) -> date | None:
     return None
 
 
-def _class_a_ratio(conn: Connection, series_id: str) -> tuple[Decimal, int | None] | None:
+def _apply_fee_table(
+    class_id: str,
+    gross: Decimal,
+    net: Decimal | None,
+    overrides: dict[str, tuple[Decimal | None, Decimal | None]],
+) -> tuple[Decimal, Decimal | None, str]:
+    """Use a fee-table figure only when it has more decimals and rounds to the stored fact."""
+    replacement = overrides.get(class_id)
+    if replacement is None:
+        return gross, net, ""
+    source = ""
+    used_gross = gross
+    used_net = net
+    if replacement[0] is not None and rounds_to_stored(replacement[0], gross):
+        used_gross = replacement[0]
+        source = "fee table text"
+    if net is not None and replacement[1] is not None and rounds_to_stored(replacement[1], net):
+        used_net = replacement[1]
+        source = "fee table text"
+    return used_gross, used_net, source
+
+
+def _class_a_value(
+    found: tuple[str, Decimal, int | None],
+    overrides: dict[str, tuple[Decimal | None, Decimal | None]],
+) -> tuple[Decimal, int | None, bool]:
+    class_id, value, dcml = found
+    replacement = overrides.get(class_id)
+    if replacement is not None and replacement[0] is not None and rounds_to_stored(replacement[0], value):
+        return replacement[0], dcml, True
+    return value, dcml, False
+
+
+def _still_rounded(gross, net_row, waiver, class_a_dcml, class_id, overrides, class_a_replaced, convert_after) -> bool:
+    replacement = overrides.get(class_id)
+    gross_replaced = (
+        replacement is not None
+        and replacement[0] is not None
+        and rounds_to_stored(replacement[0], Decimal(gross["value"]))
+    )
+    net_replaced = (
+        net_row is not None
+        and replacement is not None
+        and replacement[1] is not None
+        and rounds_to_stored(replacement[1], Decimal(net_row["value"]))
+    )
+    if dcml_is_finer_than_four(gross.get("dcml")) and not gross_replaced:
+        return True
+    if waiver and net_row is not None and dcml_is_finer_than_four(net_row.get("dcml")) and not net_replaced:
+        return True
+    if convert_after is not None and dcml_is_finer_than_four(class_a_dcml) and not class_a_replaced:
+        return True
+    return False
+
+
+def _conversion_label(kind: str, after: Decimal | None) -> str:
+    if after is None:
+        return "does not convert"
+    if after == int(after):
+        label = f"converts to A after {int(after)} years"
+    else:
+        months = int((after * 12).to_integral_value())
+        label = f"converts to A after {months} months"
+    if kind == "assumed":
+        return f"assumed: {label}"
+    return label
+
+
+def _class_a_ratio(conn: Connection, series_id: str) -> tuple[str, Decimal, int | None] | None:
     row = conn.execute(
         text(
             """
-            SELECT f.value, f.dcml
+            SELECT sc.class_id, f.value, f.dcml
             FROM share_classes sc
             JOIN facts f ON f.class_id = sc.class_id AND f.tag = 'ExpensesOverAssets'
             JOIN filings fi ON fi.id = f.filing_id AND fi.is_current
@@ -495,7 +754,7 @@ def _class_a_ratio(conn: Connection, series_id: str) -> tuple[Decimal, int | Non
     ).first()
     if row is None:
         return None
-    return Decimal(row[0]), None if row[1] is None else int(row[1])
+    return row[0], Decimal(row[1]), None if row[2] is None else int(row[2])
 
 
 def _cause(assumption: str, note: str, rounded: bool) -> str:
@@ -503,8 +762,10 @@ def _cause(assumption: str, note: str, rounded: bool) -> str:
         return "Class A expense ratio is not filed"
     if rounded:
         return ROUNDED_RATIO
-    if assumption == CONVERTS_TO_A:
-        return "conversion to Class A after 8 years"
+    if "converts to A" in assumption:
+        if "after 8 years" in assumption:
+            return "conversion to Class A after 8 years"
+        return "stated conversion period"
     if assumption.startswith("net until"):
         return "waiver ends on the filed date"
     if assumption == "net for year 1 only":
@@ -609,6 +870,7 @@ def render_cost_report(
     checks: list[ExampleCheck],
     fxaix: dict | None = None,
     ratio_precision: dict | None = None,
+    diagnose: tuple[str, ...] = (),
 ) -> str:
     """Markdown report: pass rates, misses grouped by cause, then each class outside $1."""
     total = len(checks)
@@ -626,8 +888,10 @@ def render_cost_report(
         "the redemption column only when no front-end charge is filed.",
         "The net ratio applies until the filed waiver termination date, counted from the",
         "effective date, and the gross ratio applies after it. A waiver with no date uses",
-        "the net ratio for year 1 only. Every Class C share whose series has a loaded",
-        "Class A uses the C ratio for years 1–8 and the Class A ratio for years 9–10.",
+        "the net ratio for year 1 only. A Class C share converts to Class A after the period",
+        "its filing states. If the filing says the shares do not convert, the C ratio is",
+        "kept for all 10 years. If the filing states no period, conversion after 8 years",
+        "is assumed.",
         "",
         f"{within} of {total} classes ({share:.1%}) are within $1 on every filed example year.",
         "The target is at least 95% of the 213 loaded classes.",
@@ -636,7 +900,7 @@ def render_cost_report(
     lines.extend(_horizon_section(checks))
     lines.extend(_class_type_section(checks))
     lines.extend(_conversion_section(checks))
-    lines.extend(_precision_section(ratio_precision))
+    lines.extend(_precision_section(ratio_precision, checks))
     lines.extend(_cause_section(checks))
     lines.extend(
         [
@@ -659,7 +923,7 @@ def render_cost_report(
                 fund=(check.fund_name or "").replace("|", "/"),
                 worst=worst,
                 assumption=check.assumption.replace("|", "/"),
-                note=check.note.replace("|", "/"),
+                note=_shown_note(check).replace("|", "/"),
             )
         )
     lines.extend(["", "## Year by year, for classes outside $1", ""])
@@ -667,7 +931,7 @@ def render_cost_report(
         lines.append(f"### {check.ticker or check.class_id} {check.class_name or ''}".rstrip())
         lines.append("")
         if not check.horizons:
-            lines.append(check.note or "not computable")
+            lines.append(_shown_note(check) or "not computable")
             lines.append("")
             continue
         lines.append("| Years | Column | Filed | Computed | Difference |")
@@ -676,11 +940,12 @@ def render_cost_report(
             lines.append(
                 f"| {row.years} | {row.kind} | {row.filed.quantize(_DOLLAR)} | {row.computed.quantize(_DOLLAR)} | {row.difference.quantize(_DOLLAR)} |"
             )
-        if check.note:
+        if _shown_note(check):
             lines.append("")
-            lines.append(check.note)
+            lines.append(_shown_note(check))
         lines.append("")
     lines.extend(_fxaix_section(fxaix, checks))
+    lines.extend(_diagnose_section(checks, diagnose))
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -734,23 +999,31 @@ def _class_type_section(checks: list[ExampleCheck]) -> list[str]:
 
 def _conversion_section(checks: list[ExampleCheck]) -> list[str]:
     class_c = [check for check in checks if (check.class_type or "").upper() == "C"]
-    convertible = [check for check in class_c if check.within_without_conversion is not None]
-    with_match = sum(1 for check in convertible if check.within_one_dollar)
-    without_match = sum(1 for check in convertible if check.within_without_conversion)
-    missing = len(class_c) - len(convertible)
     lines = [
         "## Class C conversion",
         "",
-        f"{len(class_c)} Class C shares. {len(convertible)} have a loaded Class A.",
-        f"With conversion to Class A after 8 years, {with_match} of {len(convertible)} are within $1.",
-        f"Without conversion, {without_match} of {len(convertible)} are within $1.",
-        f"{missing} have no loaded Class A, so they stay on the C ratio for all 10 years.",
+        "Stated means the filing gives a period. Assumed means nothing was found, so the",
+        "check uses 8 years. No conversion means the filing says the shares do not convert,",
+        "or the series has no loaded Class A.",
         "",
+        "| | Classes | Within $1 |",
+        "| --- | --- | --- |",
     ]
+    labels = (("stated", "Stated"), ("assumed", "Assumed"), ("no", "No conversion"))
+    for kind, label in labels:
+        group = [check for check in class_c if check.conversion_kind == kind]
+        passed = sum(1 for check in group if check.within_one_dollar)
+        lines.append(f"| {label} | {len(group)} | {passed} |")
+    stated = [check for check in class_c if check.conversion_kind == "stated"]
+    if stated:
+        detail = ", ".join(f"{check.ticker or check.class_id} ({check.assumption})" for check in stated)
+        lines.append("")
+        lines.append(f"Stated periods: {detail}.")
+    lines.append("")
     return lines
 
 
-def _precision_section(ratio_precision: dict | None) -> list[str]:
+def _precision_section(ratio_precision: dict | None, checks: list[ExampleCheck]) -> list[str]:
     lines = ["## Expense ratio precision", ""]
     if not ratio_precision:
         lines.append("dcml was not read from facts.")
@@ -760,8 +1033,13 @@ def _precision_section(ratio_precision: dict | None) -> list[str]:
         f"{ratio_precision['finer']} of {ratio_precision['facts']} current "
         "ExpensesOverAssets and NetExpensesOverAssets facts have dcml greater than 4."
     )
+    used = sum(1 for check in checks if check.source == "fee table text")
     lines.append(
-        "A cost miss that uses one of those ratios is grouped as "
+        f"{used} classes use a fee-table total with more decimals in the check only "
+        "(source = fee table text). The stored fact is unchanged."
+    )
+    lines.append(
+        "A cost miss that still uses a stored ratio with dcml greater than 4 is grouped as "
         f"\"{ROUNDED_RATIO}\"."
     )
     lines.append("")
@@ -786,6 +1064,66 @@ def _cause_section(checks: list[ExampleCheck]) -> list[str]:
         tickers = ", ".join(check.ticker or check.class_id for check in groups[cause])
         lines.append(f"| {cause} | {len(groups[cause])} | {tickers} |")
     lines.append("")
+    return lines
+
+
+def _show_ratio(value: Decimal) -> str:
+    return format(value.quantize(Decimal("0.00000001"), rounding=ROUND_HALF_UP), "f")
+
+
+def _shown_note(check: ExampleCheck) -> str:
+    if check.source:
+        return f"{check.note} source = {check.source}".strip()
+    return check.note
+
+
+def _diagnose_section(checks: list[ExampleCheck], tickers: tuple[str, ...]) -> list[str]:
+    if not tickers:
+        return []
+    by_ticker = {(check.ticker or "").upper(): check for check in checks}
+    lines = [
+        "## Diagnosed classes",
+        "",
+        "Inputs as used in the check, and the filed example against that result.",
+        "",
+    ]
+    for ticker in tickers:
+        check = by_ticker.get(ticker.upper())
+        lines.append(f"### {ticker}")
+        lines.append("")
+        if check is None:
+            lines.append("This ticker is not in the loaded classes.")
+            lines.append("")
+            continue
+        if check.effective_date is None:
+            effective = "none"
+        elif check.effective_from_filing_date:
+            effective = f"none; counted from the filing date {check.effective_date.isoformat()}"
+        else:
+            effective = check.effective_date.isoformat()
+        waiver = "none" if check.waiver_end is None else check.waiver_end.isoformat()
+        ratios = ", ".join(
+            f"year {index}: {_show_ratio(ratio)}" for index, ratio in enumerate(check.ratios_used, start=1)
+        )
+        lines.append(f"Assumption: {check.assumption or '—'}")
+        lines.append(f"Effective date: {effective}")
+        lines.append(f"Waiver end: {waiver}")
+        lines.append(f"Ratios: {ratios or '—'}")
+        if check.source:
+            lines.append(f"source = {check.source}")
+        lines.append("")
+        if not check.horizons:
+            lines.append(check.note or "not computable")
+            lines.append("")
+            continue
+        lines.append("| Years | Column | Filed | Computed | Difference |")
+        lines.append("| --- | --- | --- | --- | --- |")
+        for row in check.horizons:
+            lines.append(
+                f"| {row.years} | {row.kind} | {row.filed.quantize(_DOLLAR)} | "
+                f"{row.computed.quantize(_DOLLAR)} | {row.difference.quantize(_DOLLAR)} |"
+            )
+        lines.append("")
     return lines
 
 

@@ -19,8 +19,11 @@ from app.costs import (
     deferred_load_fact,
     dcml_is_finer_than_four,
     example_cost,
+    fee_table_ratios,
     front_load_fact,
+    parse_conversion,
     ratio_schedule,
+    rounds_to_stored,
     render_cost_report,
 )
 from app.gates import g2_check
@@ -142,8 +145,29 @@ def test_dcml_above_four_marks_a_rounded_sec_ratio():
     assert not dcml_is_finer_than_four(32767)
 
 
+def test_conversion_parser_reads_the_stated_period():
+    eight = parse_conversion("after eight years")
+    digits = parse_conversion("8 years")
+    ten = parse_conversion("10 years after purchase")
+    refused = parse_conversion("do not convert")
+    assert eight is not None and eight.converts and eight.after_years == Decimal(8)
+    assert digits is not None and digits.converts and digits.after_years == Decimal(8)
+    assert ten is not None and ten.converts and ten.after_years == Decimal(10)
+    assert refused is not None and not refused.converts
+    assert parse_conversion("convertible securities and Class A shares") is None
+
+
+def test_fee_table_ratio_is_used_only_when_it_rounds_to_the_stored_fact():
+    text = "Class A Management fees 0.25% Total annual fund operating expenses 0.580%"
+    gross, net = fee_table_ratios(text, "Class A")
+    assert gross == Decimal("0.580") / Decimal(100)
+    assert net is None
+    assert rounds_to_stored(gross, Decimal("0.0058"))
+    assert not rounds_to_stored(Decimal("0.00015"), Decimal("0.0001"))
+
+
 def test_waiver_and_conversion_schedules():
-    no_date = ratio_schedule(Decimal("0.010"), Decimal("0.008"), True, None, None, False, None, years=3)
+    no_date = ratio_schedule(Decimal("0.010"), Decimal("0.008"), True, None, None, None, None, years=3)
     assert no_date == [Decimal("0.008"), Decimal("0.010"), Decimal("0.010")]
     through_one_year = ratio_schedule(
         Decimal("0.010"),
@@ -151,12 +175,14 @@ def test_waiver_and_conversion_schedules():
         True,
         date(2026, 1, 1),
         date(2027, 1, 1),
-        False,
+        None,
         None,
         years=3,
     )
     assert through_one_year == [Decimal("0.008"), Decimal("0.010"), Decimal("0.010")]
-    converted = ratio_schedule(Decimal("0.013"), None, False, None, None, True, Decimal("0.006"))
+    converted = ratio_schedule(Decimal("0.013"), None, False, None, None, Decimal(8), Decimal("0.006"))
+    stayed = ratio_schedule(Decimal("0.013"), None, False, None, None, Decimal(10), Decimal("0.006"))
+    assert stayed == [Decimal("0.013")] * 10
     assert converted[:8] == [Decimal("0.013")] * 8
     assert converted[8:] == [Decimal("0.006"), Decimal("0.006")]
 
@@ -168,14 +194,16 @@ def test_report_counts_classes_within_one_dollar_and_lists_the_rest():
         "C2", "GFACX", "Growth Fund", "Class C", True, False, "converts to A after 8 years",
         "A share-class conversion schedule is not a numeric fact.", (missed,),
         class_type="C",
+        conversion_kind="stated",
         within_without_conversion=True,
     )
     report = render_cost_report([ok, bad], ratio_precision={"facts": 10, "finer": 2})
     assert "1 of 2 classes (50.0%) are within $1" in report
     assert "GFACX" in report
     assert "conversion schedule" in report
-    assert "With conversion to Class A after 8 years, 0 of 1 are within $1." in report
-    assert "Without conversion, 1 of 1 are within $1." in report
+    assert "| Stated | 1 | 0 |" in report
+    assert "| Assumed | 0 | 0 |" in report
+    assert "| No conversion | 0 | 0 |" in report
     assert "2 of 10 current" in report
     assert "VTSAX" not in report.split("## Outside $1", 1)[1].split("## Year by year", 1)[0]
 

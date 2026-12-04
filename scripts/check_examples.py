@@ -19,7 +19,12 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from sqlalchemy import create_engine, text  # noqa: E402
 
-from app.costs import expense_example_check, render_cost_report  # noqa: E402
+from app.costs import (  # noqa: E402
+    expense_example_check,
+    fee_table_ratios,
+    mentions_conversion_to_class_a,
+    render_cost_report,
+)
 from load_funds import (  # noqa: E402
     WAIVER_DATE_TAG,
     _iter_tsv,
@@ -35,6 +40,8 @@ FXAIX_ZIP = DOWNLOADS / "2026q2_rr1.zip"
 FXAIX_ACCESSION = "0000819118-26-000072"
 FXAIX_CLASS = "C000100045"
 FXAIX_TAG = "ExpensesOverAssets"
+DIAGNOSE = ("BGSAX", "PRWCX", "FDTRX")
+YEAR10_TAGS = {"ExpenseExampleYear10", "ExpenseExampleNoRedemptionYear10"}
 
 
 def main() -> int:
@@ -56,7 +63,13 @@ def main() -> int:
                 row[0]
                 for row in conn.execute(text("SELECT class_id FROM share_classes ORDER BY class_id"))
             ]
-            checks = [expense_example_check(class_id, conn) for class_id in class_ids]
+            conversion_texts, ratio_overrides, footnote_rows = read_stated_terms(conn)
+            checks = [
+                expense_example_check(
+                    class_id, conn, conversion_texts.get(class_id, []), ratio_overrides
+                )
+                for class_id in class_ids
+            ]
             ratio_precision = precision_counts(conn)
             conn.rollback()
     except Exception as exc:
@@ -64,11 +77,16 @@ def main() -> int:
         if "://" in message or "password" in message.lower():
             message = type(exc).__name__
         raise SystemExit(f"could not read facts ({message})") from None
-    report = render_cost_report(checks, fxaix, ratio_precision)
+    report = render_cost_report(checks, fxaix, ratio_precision, DIAGNOSE)
     destination = ROOT / "reports" / "cost_check.md"
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(report, encoding="utf-8")
     within = sum(1 for check in checks if check.within_one_dollar)
+    stated = sum(1 for check in checks if check.conversion_kind == "stated")
+    assumed = sum(1 for check in checks if check.conversion_kind == "assumed")
+    refused = sum(1 for check in checks if check.conversion_kind == "no")
+    print(f"year-10 footnotes with text: {footnote_rows}")
+    print(f"class C conversion: stated {stated}, assumed {assumed}, no conversion {refused}")
     print(f"waiver dates inserted: {inserted}")
     print(f"dcml values written: {filled}")
     print(
@@ -77,6 +95,99 @@ def main() -> int:
     print(f"{within} of {len(checks)} classes within $1")
     print(f"wrote {destination.relative_to(ROOT)}")
     return 0
+
+
+def _is_fee_table(tag: str) -> bool:
+    lowered = tag.lower()
+    return "expense" in lowered and "table" in lowered and "example" not in lowered
+
+
+def read_stated_terms(conn) -> tuple[dict[str, list[str]], dict, int]:
+    """Conversion sentences for Class C, and fee-table ratios where dcml is finer than 4."""
+    import zipfile
+
+    classes = list(
+        conn.execute(
+            text(
+                """
+                SELECT sc.class_id, sc.series_id, sc.name AS class_name, sc.class_type,
+                       fi.accession_number, fi.data_release, fi.source_zip,
+                       bool_or(f.dcml > 4 AND f.dcml < 32767) AS finer
+                FROM share_classes sc
+                JOIN facts f ON f.class_id = sc.class_id
+                  AND f.tag IN ('ExpensesOverAssets', 'NetExpensesOverAssets')
+                JOIN filings fi ON fi.id = f.filing_id AND fi.is_current
+                GROUP BY sc.class_id, sc.series_id, sc.name, sc.class_type,
+                         fi.accession_number, fi.data_release, fi.source_zip
+                """
+            )
+        ).mappings()
+    )
+    by_zip: dict[Path, list[dict]] = {}
+    for row in classes:
+        path = _zip_path(row["source_zip"], row["data_release"])
+        if path is not None:
+            by_zip.setdefault(path, []).append(dict(row))
+    footnotes: dict[str, list[str]] = {}
+    series_terms: dict[tuple[str, str], list[str]] = {}
+    tables: dict[tuple[str, str, str], list[str]] = {}
+    footnote_rows = 0
+    for path, group in by_zip.items():
+        adshs = {row["accession_number"] for row in group}
+        class_c = {row["class_id"] for row in group if (row["class_type"] or "").upper() == "C"}
+        class_series = {row["class_id"]: row["series_id"] for row in group}
+        finer_adshs = {row["accession_number"] for row in group if row["finer"]}
+        with zipfile.ZipFile(path) as zf:
+            for row in _iter_tsv(zf, "num"):
+                adsh = (row.get("adsh") or "").strip()
+                if adsh not in adshs:
+                    continue
+                if (row.get("tag") or "").strip() not in YEAR10_TAGS:
+                    continue
+                class_id = (row.get("class") or "").strip().upper()
+                if class_id not in class_c:
+                    continue
+                foot = (row.get("footnote") or "").strip()
+                if not foot:
+                    continue
+                footnote_rows += 1
+                footnotes.setdefault(class_id, []).append(foot)
+            for row in _iter_tsv(zf, "txt"):
+                adsh = (row.get("adsh") or "").strip()
+                if adsh not in adshs:
+                    continue
+                series_id = (row.get("series") or "").strip().upper()
+                class_id = (row.get("class") or "").strip().upper()
+                if not series_id:
+                    series_id = class_series.get(class_id, "")
+                value = row.get("value") or ""
+                tag = (row.get("tag") or "").strip()
+                if adsh in finer_adshs and _is_fee_table(tag):
+                    tables.setdefault((adsh, series_id, class_id), []).append(value)
+                if series_id and mentions_conversion_to_class_a(value):
+                    series_terms.setdefault((adsh, series_id), []).append(value)
+        print(f"{path.name}: conversion and fee-table text read")
+    texts: dict[str, list[str]] = {}
+    overrides: dict[str, tuple] = {}
+    for row in classes:
+        class_id = row["class_id"]
+        if (row["class_type"] or "").upper() == "C":
+            collected = list(footnotes.get(class_id, []))
+            collected.extend(series_terms.get((row["accession_number"], row["series_id"]), []))
+            texts[class_id] = collected
+        if not row["finer"]:
+            continue
+        blocks = []
+        blocks.extend(tables.get((row["accession_number"], row["series_id"], class_id), []))
+        blocks.extend(tables.get((row["accession_number"], row["series_id"], ""), []))
+        gross = net = None
+        for block in blocks:
+            found_gross, found_net = fee_table_ratios(block, row["class_name"])
+            gross = gross if gross is not None else found_gross
+            net = net if net is not None else found_net
+        if gross is not None or net is not None:
+            overrides[class_id] = (gross, net)
+    return texts, overrides, footnote_rows
 
 
 def backfill_waiver_dates(conn) -> int:
