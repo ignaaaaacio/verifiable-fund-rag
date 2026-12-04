@@ -398,6 +398,41 @@ def test_a_finer_ratio_is_marked_rounded_in_the_sec_data():
     assert format_value({**fact, "dcml": 4}) == "0.01%"
 
 
+def test_citations_include_the_filing_cik():
+    fact = _ratio()
+    fact["cik"] = "0000051931"
+    fact["fund_name"] = "Growth Fund of America"
+    fact["metrics"] = ["expense_ratio"]
+    passage = {
+        "passage_id": 9,
+        "section": "Strategy",
+        "content": "The fund invests primarily in Europe.",
+        "accession_number": "0000051931-26-000586",
+        "fund_name": "EUPAC FUND",
+        "filed_at": "2026-01-02",
+        "cik": "51931",
+        "score": 1.0,
+    }
+    result = finish(
+        "What does the fund invest in?",
+        _decision(route="mixed"),
+        [fact],
+        [passage],
+        Scripted(
+            data=_answer(
+                _claim("The expense ratio is 0.58%.", fact_ids=[1]),
+                _claim("It invests primarily in Europe.", passage_ids=[9]),
+            )
+        ),
+    )
+    fact_cite, passage_cite = result["claims"][0]["citations"][0], result["claims"][1]["citations"][0]
+    assert fact_cite["cik"] == "0000051931"
+    assert fact_cite["fund"] == "Growth Fund of America"
+    assert passage_cite["cik"] == "51931"
+    assert passage_cite["text"] == "The fund invests primarily in Europe."
+    assert passage_cite["filed"] == "2026-01-02"
+
+
 def test_empty_question_is_rejected():
     assert client.post("/v1/ask", json={"question": ""}).status_code == 422
     assert client.post("/v1/ask", json={"question": "   "}).status_code == 422

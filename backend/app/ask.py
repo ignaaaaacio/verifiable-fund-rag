@@ -457,6 +457,7 @@ def _absorb_cost(collected: dict, row: dict, template: str, ref: ShareClassRef |
                 "period": None,
                 "accession_number": row.get("accession_number"),
                 "filed_at": row.get("filed_at"),
+                "cik": row.get("cik"),
                 "metrics": [],
                 "class_name": ref.class_name if ref else None,
                 "ticker": ref.ticker if ref else None,
@@ -494,6 +495,7 @@ def _passages(question: str, decision: RouteDecision, refs: list[ShareClassRef],
                 "content": hit.content,
                 "accession_number": hit.accession_number,
                 "filed_at": hit.filed_at,
+                "cik": hit.cik,
                 "fund_name": hit.fund_name,
                 "ticker": ", ".join(tickers),
             }
@@ -645,24 +647,30 @@ def _present_claim(claim: dict, facts: list[dict], passages: list[dict]) -> dict
                 "tag": fact.get("tag"),
                 "value": format_value(fact),
                 "raw_value": format(Decimal(fact["value"]), "f"),
+                "fund": fact.get("fund_name"),
                 "class_name": fact.get("class_name"),
                 "ticker": fact.get("ticker"),
                 "accession": fact.get("accession_number"),
                 "filed": filed.isoformat() if hasattr(filed, "isoformat") else filed,
+                "cik": fact.get("cik"),
             }
         )
     for passage_id in claim.get("passage_ids") or []:
         row = by_passage.get(int(passage_id))
         if row is None:
             continue
+        filed = row.get("filed_at")
         citations.append(
             {
                 "type": "passage",
                 "passage_id": int(passage_id),
                 "section": row.get("section"),
                 "snippet": _snippet(row.get("content") or ""),
+                "text": row.get("content") or "",
                 "accession": row.get("accession_number"),
                 "fund": row.get("fund_name"),
+                "filed": filed.isoformat() if hasattr(filed, "isoformat") else filed,
+                "cik": row.get("cik"),
             }
         )
     return {

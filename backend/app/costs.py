@@ -169,7 +169,7 @@ def load_class_facts(conn: Connection, class_id: str) -> list[dict]:
         text(
             """
             SELECT f.id AS fact_id, f.tag, f.value, f.unit, f.dcml, f.class_id, f.series_id,
-                   fi.accession_number, fi.filed_at, fi.effective_date,
+                   fi.accession_number, fi.filed_at, fi.effective_date, fi.cik,
                    sc.ticker, sc.name AS class_name, sc.class_type, funds.name AS fund_name
             FROM share_classes sc
             JOIN funds ON funds.series_id = sc.series_id
@@ -837,6 +837,7 @@ def cost_at_amount(conn: Connection, class_id: str, amount: Decimal, years: int)
         "series_id": gross["series_id"],
         "accession_number": gross["accession_number"],
         "filed_at": gross["filed_at"],
+        "cik": gross.get("cik"),
         "computed": True,
         "label": "before breakpoint discounts" if qualifying else None,
         "inputs": inputs,

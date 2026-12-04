@@ -30,7 +30,7 @@ backend/            FastAPI app (Python 3.12)
 db/migrations/      SQL for Supabase Postgres + pgvector
 scripts/            data tools (sec_spike.py, loaders)
 eval/               FundQA-150 and evaluation runner (later)
-frontend/           React app (later)
+frontend/           React ask page
 docs/decisions/     architecture decision records (ADRs)
 ```
 
@@ -54,6 +54,16 @@ Run the tests:
 cd backend && pytest -q
 cd .. && pytest -q scripts
 ```
+
+## Run the web app
+
+With the API running on port 8000:
+
+```bash
+cd frontend && npm install && npm run dev
+```
+
+Then open http://localhost:5173.
 
 ## Set up the database (Supabase)
 

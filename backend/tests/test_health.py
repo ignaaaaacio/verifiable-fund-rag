@@ -18,3 +18,8 @@ def test_openapi_is_generated():
     response = client.get("/openapi.json")
     assert response.status_code == 200
     assert "/v1/health" in response.json()["paths"]
+
+
+def test_local_frontend_origin_is_allowed():
+    response = client.get("/v1/health", headers={"Origin": "http://localhost:5173"})
+    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"

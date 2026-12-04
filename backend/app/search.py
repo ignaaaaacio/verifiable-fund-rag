@@ -28,6 +28,7 @@ class Hit:
     accession_number: str
     filed_at: date
     fund_name: str
+    cik: str | None = None
 
 
 _COLUMNS = """
@@ -40,6 +41,7 @@ _COLUMNS = """
     passages.content,
     filings.accession_number,
     filings.filed_at,
+    filings.cik,
     funds.name AS fund_name
 """
 
@@ -97,6 +99,7 @@ def _hit(row, score: float) -> Hit:
         accession_number=row["accession_number"],
         filed_at=filed_at,
         fund_name=row["fund_name"],
+        cik=row.get("cik"),
     )
 
 

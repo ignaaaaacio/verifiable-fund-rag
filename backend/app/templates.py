@@ -26,7 +26,8 @@ COLUMNS = """
     f.class_id AS class_id,
     f.series_id AS series_id,
     fi.accession_number AS accession_number,
-    fi.filed_at AS filed_at
+    fi.filed_at AS filed_at,
+    fi.cik AS cik
 """
 
 _FROM = """
