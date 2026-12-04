@@ -38,6 +38,7 @@ EXAMPLE_TAGS = (
     "ExpenseExampleYear05",
     "ExpenseExampleYear10",
 )
+WAIVER_DATE_TAG = "FeeWaiverOrReimbursementOverAssetsDateOfTermination"
 RETURN_TAG = "AvgAnnlRtrPct"
 SECTIONS = {
     "RiskTextBlock": "principal_risk",
@@ -276,6 +277,24 @@ def parse_date(value: str | None) -> date | None:
     return None
 
 
+def parse_waiver_date(value: str) -> date | None:
+    """Date of termination as filed in the text set. Blank and unreadable text return None."""
+    text = (value or "").strip().strip(".").strip()
+    text = re.sub(r"([A-Za-z])(\d)", r"\1 \2", text)
+    text = re.sub(r"\s+", " ", text)
+    for fmt in ("%Y-%m-%d", "%B %d, %Y", "%b %d, %Y", "%m/%d/%Y", "%Y%m%d"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def waiver_date_number(day: date) -> Decimal:
+    """YYYYMMDD, so the date fits the numeric facts table."""
+    return Decimal(day.strftime("%Y%m%d"))
+
+
 def parse_number(value: str | None) -> Decimal | None:
     text = (value or "").strip().replace(",", "")
     if not text:
@@ -284,6 +303,17 @@ def parse_number(value: str | None) -> Decimal | None:
         return Decimal(text)
     except InvalidOperation:
         return None
+
+
+def parse_dcml(value: str | None) -> int | None:
+    """SEC dcml column. Blank text is None. 32767 means the filer gave no decimal scale."""
+    text = (value or "").strip()
+    if not text:
+        return None
+    text = text.split(".", 1)[0]
+    if text.lstrip("-").isdigit():
+        return int(text)
+    return None
 
 
 def parse_qtrs(value: str | None) -> int | None:
@@ -442,6 +472,39 @@ def _wanted_adsh(filings_by_class: dict[str, dict]) -> dict[str, str]:
     return chosen
 
 
+def _append_waiver_date(row, adsh, adshs, series_ids, class_ids, class_series, fact_rows) -> None:
+    """Keep a termination date from txt.tsv as a YYYYMMDD fact. The number file does not carry it."""
+    if adsh not in adshs or not is_standard_version(row.get("version") or ""):
+        return
+    series_id = row_series(row, class_series)
+    class_id = (row.get("class") or "").strip().upper() or None
+    if series_id not in series_ids:
+        return
+    if class_id and class_id not in class_ids:
+        return
+    day = parse_waiver_date(row.get("value") or "")
+    if day is None:
+        return
+    version = (row.get("version") or "").strip()
+    fact_rows.append(
+        {
+            "adsh": adsh,
+            "series_id": series_id,
+            "class_id": class_id,
+            "raw_tag": WAIVER_DATE_TAG,
+            "tag": WAIVER_DATE_TAG,
+            "value": waiver_date_number(day),
+            "unit": "date",
+            "qtrs": None,
+            "dcml": None,
+            "period": None,
+            "dims": {},
+            "version": version,
+            "label_key": (WAIVER_DATE_TAG, version),
+        }
+    )
+
+
 def _read_zip(
     zip_path: Path,
     adshs: set[str],
@@ -506,6 +569,7 @@ def _read_zip(
                     "value": value,
                     "unit": (row.get("uom") or "").strip(),
                     "qtrs": parse_qtrs(row.get("qtrs")),
+                    "dcml": parse_dcml(row.get("dcml")),
                     "period": period_for(raw_tag, row.get("qtrs")),
                     "dims": parse_otherdims(row.get("otherdims") or ""),
                     "version": version,
@@ -515,6 +579,9 @@ def _read_zip(
         for row in _iter_tsv(zf, "txt"):
             adsh = (row.get("adsh") or "").strip()
             raw_tag = (row.get("tag") or "").strip()
+            if raw_tag == WAIVER_DATE_TAG:
+                _append_waiver_date(row, adsh, adshs, series_ids, class_ids, class_series, fact_rows)
+                continue
             if adsh not in adshs or raw_tag not in text_tags or not is_standard_version(row.get("version") or ""):
                 continue
             series_id = row_series(row, class_series)
@@ -752,6 +819,7 @@ def _execute_script(conn, path: Path) -> None:
 def apply_migrations(conn) -> None:
     _execute_script(conn, ROOT / "db" / "migrations" / "001_init.sql")
     _execute_script(conn, ROOT / "db" / "migrations" / "002_loader.sql")
+    _execute_script(conn, ROOT / "db" / "migrations" / "003_fact_precision.sql")
 
 
 def write_database(url: str, loaded: dict) -> None:
@@ -844,6 +912,7 @@ def write_database(url: str, loaded: dict) -> None:
                         "label": fact["label"],
                         "dims": Json(fact["dims"]),
                         "qtrs": fact["qtrs"],
+                        "dcml": fact.get("dcml"),
                         "version": fact["version"],
                     }
                     for fact in facts_by_adsh.get(filing["adsh"], [])
@@ -853,11 +922,11 @@ def write_database(url: str, loaded: dict) -> None:
                         """
                         INSERT INTO facts (
                             filing_id, series_id, class_id, tag, raw_tag, value, unit, period, label,
-                            dims, qtrs, version
+                            dims, qtrs, dcml, version
                         )
                         VALUES (
                             %(filing_id)s, %(series_id)s, %(class_id)s, %(tag)s, %(raw_tag)s, %(value)s,
-                            %(unit)s, %(period)s, %(label)s, %(dims)s, %(qtrs)s, %(version)s
+                            %(unit)s, %(period)s, %(label)s, %(dims)s, %(qtrs)s, %(dcml)s, %(version)s
                         )
                         """,
                         fact_params,

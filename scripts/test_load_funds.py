@@ -3,6 +3,7 @@
 import os
 import sys
 import zipfile
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlparse
@@ -18,6 +19,22 @@ NEW = "0000000001-26-000010"
 OLD = "0000000001-26-000001"
 SERIES = "S000000001"
 CLASS = "C000000001"
+
+
+def test_parse_dcml_keeps_an_integer_scale():
+    assert load_funds.parse_dcml("6") == 6
+    assert load_funds.parse_dcml("4.0") == 4
+    assert load_funds.parse_dcml("") is None
+    assert load_funds.parse_dcml("32767") == 32767
+
+
+def test_parse_waiver_date_accepts_the_filed_spellings():
+    assert load_funds.parse_waiver_date("January 30, 2027") == date(2027, 1, 30)
+    assert load_funds.parse_waiver_date("April30, 2027") == date(2027, 4, 30)
+    assert load_funds.parse_waiver_date("November 30, 2027.") == date(2027, 11, 30)
+    assert load_funds.parse_waiver_date("2027-12-31") == date(2027, 12, 31)
+    assert load_funds.parse_waiver_date("") is None
+    assert load_funds.waiver_date_number(date(2027, 1, 30)) == Decimal("20270130")
 
 
 def test_parse_otherdims():
@@ -95,7 +112,7 @@ def _synthetic(directory: Path) -> dict[str, Path]:
         f"{NEW}\t123\tGrowth Fund\t485BPOS\t20260115\t20260120\n"
         f"{OLD}\t123\tGrowth Fund\t485BPOS\t20250101\t20250102\n"
     )
-    num_header = "adsh\ttag\tversion\tqtrs\tuom\tseries\tclass\totherdims\tvalue\n"
+    num_header = "adsh\ttag\tversion\tqtrs\tuom\tseries\tclass\totherdims\tvalue\tdcml\n"
     num_rows = [
         (NEW, "ExpensesOverAssets", "oef/2026", "1", "pure", SERIES, CLASS, "", "0.0050"),
         (NEW, "ExpenseExampleYear01", "oef/2026", "4", "USD", SERIES, CLASS, "", "64"),
@@ -153,11 +170,14 @@ def _synthetic(directory: Path) -> dict[str, Path]:
         (OLD, "ExpensesOverAssets", "oef/2026", "1", "pure", SERIES, CLASS, "", "0.99"),
         (NEW, "ExpensesOverAssets", "oef/2026", "1", "pure", SERIES, "C000000099", "", "0.77"),
     ]
-    num = num_header + "".join("\t".join(row) + "\n" for row in num_rows)
+    padded = [row + ("4",) for row in num_rows]
+    padded[0] = padded[0][:-1] + ("6",)
+    num = num_header + "".join("\t".join(row) + "\n" for row in padded)
     risk = "<p>The fund <b>may</b> lose money.</p>"
     txt = (
         "adsh\ttag\tversion\tseries\tclass\tescaped\tvalue\n"
         f"{NEW}\tRiskTextBlock\toef/2026\t{SERIES}\t\t1\t{risk}\n"
+        f"{NEW}\tFeeWaiverOrReimbursementOverAssetsDateOfTermination\toef/2026\t{SERIES}\t{CLASS}\t0\tJanuary 30, 2027\n"
         f"{NEW}\tObjectivePrimaryTextBlock\toef/2026\t{SERIES}\t\t0\tSeek growth.\n"
         f"{OLD}\tRiskTextBlock\toef/2026\t{SERIES}\t\t0\tOLD FILING risk.\n"
         f"{NEW}\tBarTextBlock\toef/2026\t{SERIES}\t\t0\tNot a kept tag.\n"
@@ -234,6 +254,15 @@ def test_prepare_keeps_latest_filing_and_series_level_facts(tmp_path):
         "The fund may lose money.",
         "Seek growth.",
     }
+    waiver_date = next(
+        fact for fact in loaded["facts"] if fact["raw_tag"] == "FeeWaiverOrReimbursementOverAssetsDateOfTermination"
+    )
+    assert waiver_date["value"] == Decimal("20270130")
+    assert waiver_date["unit"] == "date"
+    assert waiver_date["class_id"] == CLASS
+    assert waiver_date["dcml"] is None
+    ratio = next(fact for fact in loaded["facts"] if fact["value"] == Decimal("0.0050"))
+    assert ratio["dcml"] == 6
     assert coverage[0]["missing"] == []
 
 
