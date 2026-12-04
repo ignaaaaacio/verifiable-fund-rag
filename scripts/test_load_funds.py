@@ -237,6 +237,61 @@ def test_prepare_keeps_latest_filing_and_series_level_facts(tmp_path):
     assert coverage[0]["missing"] == []
 
 
+def test_duplicate_chunks_from_different_documents_keep_the_main_class(tmp_path):
+    zip_path = tmp_path / "tiny_rr1.zip"
+    sub = (
+        "adsh\tcik\tname\tform\tfiled\teffdate\n"
+        f"{NEW}\t123\tGrowth Fund\t485BPOS\t20260115\t20260120\n"
+    )
+    num = "adsh\ttag\tversion\tqtrs\tuom\tseries\tclass\totherdims\tvalue\n"
+    shared = "The fund may lose money."
+    spaced = "The  fund   may  lose money."
+    unique = "Class C has a contingent deferred sales charge."
+    txt = (
+        "adsh\ttag\tversion\tseries\tclass\tdocument\tescaped\tvalue\n"
+        f"{NEW}\tRiskTextBlock\toef/2026\t{SERIES}\t\tClassCProspectus\t0\t{spaced}\n"
+        f"{NEW}\tRiskTextBlock\toef/2026\t{SERIES}\t\tClassAProspectus\t0\t{shared}\n"
+        f"{NEW}\tRiskTextBlock\toef/2026\t{SERIES}\t\tClassCProspectus\t0\t{unique}\n"
+    )
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("sub.tsv", sub)
+        zf.writestr("num.tsv", num)
+        zf.writestr("txt.tsv", txt)
+    universe = tmp_path / "fund_universe.csv"
+    universe.write_text(
+        "series_id,series_name,cik,main_class_id\n"
+        f"{SERIES},Growth Fund,123,{CLASS}\n",
+        encoding="utf-8",
+    )
+    classes = tmp_path / "share_classes.csv"
+    classes.write_text(
+        "series_id,class_id,class_name,class_type,ticker\n"
+        f"{SERIES},{CLASS},Class A,A,GRWAX\n",
+        encoding="utf-8",
+    )
+    candidates = tmp_path / "candidates.csv"
+    candidates.write_text(
+        "seriesid,classid,adsh,filed,source_zip,cik\n"
+        f"{SERIES},{CLASS},{NEW},20260115,tiny_rr1.zip,123\n",
+        encoding="utf-8",
+    )
+    loaded, _coverage = load_funds.prepare(
+        [zip_path],
+        universe,
+        classes,
+        candidates,
+        ROOT / "scripts" / "tag_map.csv",
+        set(),
+    )
+    assert loaded["passages_before"] == 3
+    risks = [passage for passage in loaded["passages"] if passage["section"] == "principal_risk"]
+    assert len(risks) == 2
+    kept = next(passage for passage in risks if "lose money" in passage["content"])
+    assert kept["document"] == "ClassAProspectus"
+    assert kept["content"] == shared
+    assert any("contingent deferred" in passage["content"] for passage in risks)
+
+
 def _local_test_url() -> str:
     url = os.environ.get("TEST_DATABASE_URL", "")
     if not url:
@@ -316,3 +371,4 @@ def test_load_is_idempotent_and_facts_cite_the_filing(tmp_path):
         assert blank and all(row[0] is None for row in blank)
         embedding = conn.execute("SELECT bool_and(embedding IS NULL) FROM passages").fetchone()
         assert embedding[0] is True
+        

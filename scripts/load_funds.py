@@ -49,6 +49,8 @@ SECTIONS = {
 }
 CHUNK_WORDS = 300
 CHUNK_OVERLAP = 50
+_CLASS_STOP = {"class", "shares", "share", "fund", "the", "and", "of", "inc", "prospectus"}
+_GENERIC_CLASS_TYPES = {"investor", "institutional", "noload"}
 DATE_FORMATS = ("%Y-%m-%d", "%Y%m%d", "%d-%b-%Y", "%m/%d/%Y")
 
 
@@ -144,6 +146,89 @@ def clean_text(value: str, escaped: str) -> str:
 def split_sentences(text: str) -> list[str]:
     parts = re.split(r"(?<=[.!?])\s+", text.strip())
     return [part.strip() for part in parts if part.strip()]
+
+
+def passage_text_key(content: str) -> str:
+    """Whitespace-collapsed text used to decide that two chunks say the same thing."""
+    return re.sub(r"\s+", " ", (content or "")).strip()
+
+
+def class_markers(name: str, class_type: str, class_id: str) -> list[str]:
+    """Pieces of a share class that can appear inside a prospectus document name."""
+    markers: list[str] = []
+    folded = re.sub(r"[^a-z0-9]+", " ", (name or "").lower())
+    for token in folded.split():
+        if len(token) > 1 and token not in _CLASS_STOP:
+            markers.append(token)
+    type_token = re.sub(r"[^a-z0-9]", "", (class_type or "").lower())
+    if type_token and type_token not in _GENERIC_CLASS_TYPES:
+        if len(type_token) > 1:
+            markers.append(type_token)
+        markers.append("class" + type_token)
+    if class_id:
+        markers.append(class_id.lower())
+    unique: list[str] = []
+    for marker in markers:
+        if marker and marker not in unique:
+            unique.append(marker)
+    return unique
+
+
+def document_matches(document: str, markers: list[str]) -> bool:
+    if not document or not markers:
+        return False
+    folded = re.sub(r"[^a-z0-9]", "", document.lower())
+    return any(len(marker) > 1 and marker in folded for marker in markers)
+
+
+def row_document(row: dict) -> str:
+    document = (row.get("document") or "").strip()
+    if document:
+        return document
+    for key, value in parse_otherdims(row.get("otherdims") or "").items():
+        if key.lower() == "documentinformationdocument" and value.strip():
+            return value.strip()
+    return ""
+
+
+def dedupe_passages(passages: list[dict], funds: list[dict], classes: list[dict]) -> list[dict]:
+    """Keep one chunk per identical text within a series and section.
+
+    The copy whose prospectus document matches the fund's main class wins.
+    """
+    by_id = {item["class_id"]: item for item in classes}
+    markers = {}
+    main_ids = {}
+    for fund in funds:
+        main_ids[fund["series_id"]] = fund["main_class_id"]
+        main = by_id.get(fund["main_class_id"])
+        markers[fund["series_id"]] = class_markers(main["name"], main["class_type"], main["class_id"]) if main else []
+    groups: dict[tuple, list[tuple[int, dict]]] = defaultdict(list)
+    for index, passage in enumerate(passages):
+        key = (passage["series_id"], passage["section"], passage_text_key(passage["content"]))
+        groups[key].append((index, passage))
+    chosen: list[tuple[int, dict]] = []
+    for key, items in groups.items():
+        series_id = key[0]
+        series_markers = markers.get(series_id, [])
+        main_id = main_ids.get(series_id, "")
+
+        def preference(item: tuple[int, dict], markers=series_markers, main_id=main_id) -> tuple:
+            index, passage = item
+            document = passage.get("document") or ""
+            on_main = bool(passage.get("class_id")) and passage["class_id"] == main_id
+            return (
+                0 if document_matches(document, markers) else 1,
+                0 if on_main else 1,
+                len(document),
+                document,
+                passage.get("chunk_index") or 0,
+                index,
+            )
+
+        chosen.append(min(items, key=preference))
+    chosen.sort(key=lambda item: item[0])
+    return [passage for _index, passage in chosen]
 
 
 def chunk_text(text: str, size: int = CHUNK_WORDS, overlap: int = CHUNK_OVERLAP) -> list[str]:
@@ -445,6 +530,7 @@ def _read_zip(
             version = (row.get("version") or "").strip()
             versions[adsh].append(version)
             section = SECTIONS.get(raw_tag, raw_tag)
+            document = row_document(row)
             for index, content in enumerate(chunks):
                 passage_rows.append(
                     {
@@ -455,6 +541,7 @@ def _read_zip(
                         "content": content,
                         "tag": raw_tag,
                         "chunk_index": index,
+                        "document": document,
                     }
                 )
     return {
@@ -529,11 +616,14 @@ def build_load(
         )
     for fact in facts:
         fact["label"] = labels.get(fact.pop("label_key"), "")
+    passages_before = len(passages)
+    passages = dedupe_passages(passages, funds, classes)
     return {
         "funds": funds,
         "classes": classes,
         "filings": filing_rows,
         "facts": facts,
+        "passages_before": passages_before,
         "passages": passages,
         "class_filings": class_adsh,
         "missing_classes": sorted(class_ids - set(filings_by_class)),
@@ -592,7 +682,8 @@ def render_report(loaded: dict, coverage: list[dict], dry_run: bool) -> str:
         f"- Share classes: {len(loaded['classes'])}",
         f"- Filings: {len(loaded['filings'])}",
         f"- Facts: {len(loaded['facts'])}",
-        f"- Passages: {len(loaded['passages'])}",
+        f"- Passages: {len(loaded['passages'])} after dropping duplicate text "
+        f"({loaded.get('passages_before', len(loaded['passages']))} before)",
         "",
         "## Loaded classes",
         "",
@@ -835,7 +926,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"Funds {len(loaded['funds'])}. Share classes {len(loaded['classes'])}. "
         f"Filings {len(loaded['filings'])}. Facts {len(loaded['facts'])}. "
-        f"Passages {len(loaded['passages'])}."
+        f"Passages {len(loaded['passages'])} ({loaded.get('passages_before', len(loaded['passages']))} before deduplication)."
     )
     print(f"Classes missing a required fact group: {missing}.")
     print(f"Wrote {args.report}")
