@@ -1,0 +1,405 @@
+"""Router rules, evidence gates, and POST /v1/ask. The model is always a fake."""
+
+import importlib.util
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.ask import citation_lock, finish, format_value, g4_check, removal_reason
+from app.llm import LLMResult, LLMUnavailable, OpenAIClient
+from app.main import app
+from app.prompts import PROMPT_VERSION
+from app.resolve import name_tokens
+from app.router import MetricRequest, RouteDecision, few_shot_examples, route_by_rules, route_question
+
+client = TestClient(app)
+
+
+class Scripted:
+    def __init__(self, data=None, fail=False):
+        self.data = data or {}
+        self.fail = fail
+        self.calls = 0
+
+    def complete(self, **kwargs):
+        self.calls += 1
+        if self.fail:
+            raise LLMUnavailable("down")
+        return LLMResult(
+            data=self.data,
+            prompt_tokens=3,
+            completion_tokens=4,
+            latency_ms=5,
+            model="fake",
+            reasoning_effort="none",
+        )
+
+
+def _ratio(value="0.0058", fact_id=1):
+    return {
+        "fact_id": fact_id,
+        "tag": "ExpensesOverAssets",
+        "value": Decimal(value),
+        "unit": "pure",
+        "class_id": "C1",
+        "class_name": "Class A",
+        "ticker": "AGTHX",
+        "period": None,
+        "accession_number": "0000051931-26-001095",
+        "filed_at": "2026-01-15",
+        "metrics": ["expense_ratio"],
+    }
+
+
+def _decision(route="number", recommend=False):
+    metrics = [MetricRequest("expense_ratio")] if route in {"number", "mixed"} else []
+    return RouteDecision(route=route, metrics=metrics, asks_recommendation=recommend, text_query="risk")
+
+
+def _answer(*claims, declined=None):
+    return {"claims": list(claims), "declined_part": declined}
+
+
+def _claim(text, fact_ids=None, passage_ids=None, kind="fact"):
+    return {
+        "text": text,
+        "fact_ids": fact_ids or [],
+        "passage_ids": passage_ids or [],
+        "kind": kind,
+    }
+
+
+def test_a_short_fund_name_is_kept_and_ordinary_words_are_not():
+    assert name_tokens(["What", "does", "EUPAC", "invest", "in"]) == ["EUPAC"]
+    assert name_tokens(["Which", "is", "better", "stock", "index"]) == []
+
+
+def test_keyword_rules_cover_number_text_and_mixed():
+    number = route_by_rules("What is the expense ratio of AGTHX?")
+    text = route_by_rules("What does the fund invest in?")
+    mixed = route_by_rules("What is the expense ratio and the risk of AGTHX?")
+    advice = route_by_rules("Which is better, VFIAX or FXAIX?")
+    assert number.route == "number"
+    assert any(metric.template == "expense_ratio" for metric in number.metrics)
+    assert text.route == "text"
+    assert mixed.route == "mixed"
+    assert advice.asks_recommendation is True
+    assert text.text_query
+
+
+def test_router_uses_rules_when_the_model_is_down():
+    decision = route_question("What is the expense ratio of AGTHX?", Scripted(fail=True))
+    assert decision.source == "rules"
+    assert decision.route == "number"
+
+
+def test_few_shots_come_from_the_dev_file_only(tmp_path):
+    path = tmp_path / "fundqa_dev.csv"
+    path.write_text(
+        "question,expected_route\n"
+        "What is the fee?,number\n"
+        "What is the risk?,text\n"
+        "Buy this,decline\n",
+        encoding="utf-8",
+    )
+    shots = few_shot_examples(path)
+    assert shots == [
+        {"question": "What is the fee?", "route": "number"},
+        {"question": "What is the risk?", "route": "text"},
+    ]
+    assert few_shot_examples(tmp_path / "missing.csv") == []
+
+
+def _response(content: str):
+    class Response:
+        class Choice:
+            class Message:
+                pass
+
+            message = Message()
+
+        choices = [Choice()]
+
+        class Usage:
+            prompt_tokens = 2
+            completion_tokens = 1
+
+        usage = Usage()
+
+    Response.Choice.message.content = content
+    return Response()
+
+
+def test_request_payload_has_no_temperature(monkeypatch):
+    import app.llm as llm
+
+    llm._reasoning_rejected = False
+    llm._reasoning_logged = False
+    calls = []
+
+    class Completions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return _response('{"ok": true}')
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            self.chat = type("Chat", (), {"completions": Completions()})()
+
+    import openai
+
+    monkeypatch.setattr(openai, "OpenAI", FakeClient)
+    schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"],
+    }
+    route = OpenAIClient(api_key="test-key", model="fake").complete(
+        name="route", schema=schema, system="Route.", user="What is the expense ratio of AGTHX?"
+    )
+    answer = OpenAIClient(api_key="test-key", model="fake").complete(
+        name="answer", schema=schema, system="Answer.", user="evidence"
+    )
+    assert "temperature" not in calls[0]
+    assert "temperature" not in calls[1]
+    assert calls[0]["reasoning_effort"] == "none"
+    assert calls[0]["max_completion_tokens"] == 200
+    assert calls[1]["max_completion_tokens"] == 800
+    assert calls[0]["response_format"]["json_schema"]["strict"] is True
+    assert route.reasoning_effort == "none"
+    assert answer.data == {"ok": True}
+
+
+def test_rejected_reasoning_effort_is_omitted_once(monkeypatch, caplog):
+    import app.llm as llm
+
+    llm._reasoning_rejected = False
+    llm._reasoning_logged = False
+    calls = []
+
+    class Completions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            if "reasoning_effort" in kwargs:
+                raise RuntimeError("Unsupported value: reasoning_effort 'none' is not supported")
+            return _response('{"ok": true}')
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            self.chat = type("Chat", (), {"completions": Completions()})()
+
+    import openai
+
+    monkeypatch.setattr(openai, "OpenAI", FakeClient)
+    schema = {"type": "object", "additionalProperties": False, "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+    with caplog.at_level("WARNING"):
+        first = OpenAIClient(api_key="test-key", model="fake").complete(
+            name="route", schema=schema, system="s", user="u"
+        )
+        second = OpenAIClient(api_key="test-key", model="fake").complete(
+            name="answer", schema=schema, system="s", user="u"
+        )
+    assert "temperature" not in calls[0]
+    assert calls[0]["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in calls[1]
+    assert "reasoning_effort" not in calls[2]
+    assert first.reasoning_effort is None
+    assert second.reasoning_effort is None
+    assert caplog.text.count("omitting it") == 1
+    llm._reasoning_rejected = False
+    llm._reasoning_logged = False
+
+
+def test_insufficient_evidence_counts_as_a_decline():
+    path = Path(__file__).resolve().parents[2] / "eval" / "run_dev.py"
+    spec = importlib.util.spec_from_file_location("run_dev_scoring", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module._is_decline("declined")
+    assert module._is_decline("insufficient_evidence")
+    assert not module._is_decline("answered")
+    assert not module._is_decline("answered_fallback")
+
+
+def test_missing_key_is_unavailable():
+    with pytest.raises(LLMUnavailable):
+        OpenAIClient(api_key="").complete(name="route", schema={}, system="s", user="u")
+
+
+def test_g1_drops_an_unknown_id():
+    kept, dropped = citation_lock(
+        [_claim("The expense ratio is 0.58%.", fact_ids=[1]), _claim("Also 0.58%.", fact_ids=[99])],
+        {1},
+        set(),
+    )
+    assert dropped == 1
+    assert kept[0]["fact_ids"] == [1]
+    result = finish(
+        "ratio",
+        _decision(),
+        [_ratio()],
+        [],
+        Scripted(data=_answer(
+            _claim("The expense ratio is 0.58%.", fact_ids=[1]),
+            _claim("The expense ratio is 0.58%.", fact_ids=[99]),
+        )),
+    )
+    assert result["status"] == "answered"
+    assert result["gates"]["g1"]["dropped"] == 1
+    assert len(result["claims"]) == 1
+
+
+def test_first_failing_claim_blocks_the_answer():
+    result = finish(
+        "ratio",
+        _decision(),
+        [_ratio()],
+        [],
+        Scripted(data=_answer(
+            _claim("The ratio is 9%.", fact_ids=[1]),
+            _claim("The expense ratio is 0.58%.", fact_ids=[1]),
+        )),
+    )
+    assert result["status"] == "insufficient_evidence"
+    assert result["claims"] == []
+    assert result["gates"]["g4"]["pass"] is True
+    assert removal_reason([{"n": 1}, {"n": 2}], [{"n": 2}]) == "the first claim failed"
+    half = finish(
+        "ratio",
+        _decision(),
+        [_ratio()],
+        [],
+        Scripted(data=_answer(
+            _claim("The expense ratio is 0.58%.", fact_ids=[1]),
+            _claim("The ratio is 9%.", fact_ids=[1]),
+            _claim("The ratio is 8%.", fact_ids=[1]),
+        )),
+    )
+    assert half["status"] == "insufficient_evidence"
+    assert half["claims"] == []
+
+
+def test_g4_blocks_a_fund_with_no_evidence():
+    model = Scripted(data=_answer(_claim("The expense ratio is 0.58%.", fact_ids=[1])))
+    result = finish("ratio", _decision(), [], [], model)
+    assert result["status"] == "insufficient_evidence"
+    assert result["gates"]["g4"]["pass"] is False
+    assert model.calls == 0
+    covered = finish("nope", _decision(), [], [], model, uncovered=["NOTAFUND"])
+    assert covered["gates"]["g4"]["reason"] == "fund not covered"
+    assert model.calls == 0
+    weak = g4_check(_decision("text"), [], [{"passage_id": 7, "score": 0.001, "content": "risk"}], 0.015)
+    assert weak == (False, "no passage scored at least 0.015")
+
+
+def test_llm_down_returns_a_cited_table_or_excerpts():
+    down = Scripted(fail=True)
+    number = finish("ratio", _decision(), [_ratio()], [], down)
+    assert number["status"] == "answered_fallback"
+    assert "0.58%" in number["answer"]
+    assert number["claims"][0]["citations"][0]["accession"] == "0000051931-26-001095"
+    text = finish(
+        "risk",
+        _decision("text"),
+        [],
+        [{"passage_id": 7, "score": 0.02, "section": "risk", "content": "The fund holds 50 stocks.", "accession_number": "A", "fund_name": "Growth"}],
+        down,
+    )
+    assert text["status"] == "answered_fallback"
+    assert "50 stocks" in text["answer"]
+    assert text["claims"][0]["citations"][0]["passage_id"] == 7
+
+
+def test_correction_and_confirmation_pass_when_the_filed_number_is_copied():
+    result = finish(
+        "Is the expense ratio 1%? The expense ratio is 0.58%.",
+        _decision(),
+        [_ratio()],
+        [],
+        Scripted(data=_answer(
+            _claim("The expense ratio is 0.58%.", fact_ids=[1], kind="correction"),
+            _claim("The expense ratio is 0.58%.", fact_ids=[1], kind="confirmation"),
+        )),
+    )
+    assert result["status"] == "answered"
+    assert [claim["kind"] for claim in result["claims"]] == ["correction", "confirmation"]
+    assert "0.58%" in result["answer"]
+    assert result["model"] == "fake"
+    assert result["prompt_version"] == PROMPT_VERSION
+
+
+def test_a_number_copied_from_a_passage_passes_g2():
+    passage = {
+        "passage_id": 7,
+        "score": 0.02,
+        "section": "strategy",
+        "content": "The fund invests at least 80% of its net assets in Europe.",
+        "accession_number": "A",
+        "fund_name": "EUPAC FUND",
+    }
+    result = finish(
+        "What does EUPAC invest in?",
+        _decision("text"),
+        [],
+        [passage],
+        Scripted(data=_answer(_claim("The fund invests at least 80% of its net assets in Europe.", passage_ids=[7], kind="text"))),
+    )
+    assert result["status"] == "answered"
+    assert "80%" in result["answer"]
+    invented = finish(
+        "What does EUPAC invest in?",
+        _decision("text"),
+        [],
+        [passage],
+        Scripted(data=_answer(_claim("The fund invests 99% of its assets in Europe.", passage_ids=[7], kind="text"))),
+    )
+    assert invented["status"] == "insufficient_evidence"
+
+
+def test_a_recommendation_is_declined_with_the_facts():
+    result = finish(
+        "Which is better?",
+        _decision(recommend=True),
+        [_ratio()],
+        [],
+        Scripted(data=_answer(
+            _claim("The expense ratio is 0.58%.", fact_ids=[1]),
+            declined="This does not recommend a fund.",
+        )),
+    )
+    assert result["status"] == "declined"
+    assert "0.58%" in result["answer"]
+    assert "does not recommend" in result["answer"]
+
+
+def test_values_keep_the_filed_precision():
+    assert format_value(_ratio()) == "0.58%"
+    assert format_value({"value": Decimal("1259"), "unit": "USD", "tag": "ExpenseExampleYear10"}) == "$1,259"
+
+
+def test_a_finer_ratio_is_marked_rounded_in_the_sec_data():
+    fact = _ratio("0.0001")
+    fact["dcml"] = 6
+    fact["ticker"] = "FXAIX"
+    assert format_value(fact) == "0.01% (rounded in the SEC data)"
+    generated = finish(
+        "What is the expense ratio of FXAIX?",
+        _decision(),
+        [fact],
+        [],
+        Scripted(data=_answer(_claim("FXAIX has expenses of 0.01%.", fact_ids=[1]))),
+    )
+    fallback = finish("What is the expense ratio of FXAIX?", _decision(), [fact], [], Scripted(fail=True))
+    assert "0.01% (rounded in the SEC data)" in generated["answer"]
+    assert "0.01% (rounded in the SEC data)" in fallback["answer"]
+    assert format_value({**fact, "dcml": 4}) == "0.01%"
+
+
+def test_empty_question_is_rejected():
+    assert client.post("/v1/ask", json={"question": ""}).status_code == 422
+    assert client.post("/v1/ask", json={"question": "   "}).status_code == 422
+    assert client.post("/v1/ask", json={"question": "x" * 501}).status_code == 422
+    assert "/v1/ask" in client.get("/openapi.json").json()["paths"]

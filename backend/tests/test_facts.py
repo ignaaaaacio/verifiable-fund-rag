@@ -29,7 +29,7 @@ from app.costs import (
 from app.gates import g2_check
 from app.main import app
 from app.resolve import resolve
-from app.templates import TEMPLATES, execute_template, run_readonly
+from app.templates import TEMPLATES, _params, execute_template, run_readonly
 
 client = TestClient(app)
 ROOT = Path(__file__).resolve().parents[2]
@@ -65,6 +65,15 @@ TEMPLATE_NAMES = {
 
 def _claim(text: str, fact_ids: list[int]) -> dict:
     return {"text": text, "cited_fact_ids": fact_ids, "cited_passage_ids": []}
+
+
+def test_compare_template_binds_numbered_class_ids():
+    sql = TEMPLATES["compare_classes_metric"].sql
+    binds = _params("compare_classes_metric", sql, {"class_ids": ["A", "B"]})
+    assert binds["class_id_1"] == "A"
+    assert binds["class_id_2"] == "B"
+    assert "class_id_3" in binds
+    assert binds["metric"] == "ExpensesOverAssets"
 
 
 def test_registry_lists_the_read_only_templates():

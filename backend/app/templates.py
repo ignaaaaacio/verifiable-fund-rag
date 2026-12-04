@@ -20,6 +20,7 @@ COLUMNS = """
     f.value AS value,
     f.unit AS unit,
     f.tag AS tag,
+    f.dcml AS dcml,
     f.period AS period,
     f.dims AS dims,
     f.class_id AS class_id,
@@ -93,7 +94,7 @@ _EXAMPLE_TAGS = (
 )
 
 _SENTINEL = ""
-_NAMES = re.compile(r":([a-z_]+)\b")
+_NAMES = re.compile(r":([a-z_][a-z0-9_]*)\b")
 
 
 @dataclass(frozen=True)

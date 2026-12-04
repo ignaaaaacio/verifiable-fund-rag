@@ -1,0 +1,742 @@
+"""Answer one question: route, evidence, G4, generation, G1, G2, and a no-op G3."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from dataclasses import replace
+from decimal import Decimal, ROUND_HALF_UP
+
+from sqlalchemy import text
+from sqlalchemy.engine import Connection
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.config import get_settings
+from app.costs import dcml_is_finer_than_four
+from app.gates import extract_numbers, g2_check
+from app.llm import LLMUnavailable, OpenAIClient, reasoning_label
+from app.prompts import PROMPT_VERSION, load_prompt
+from app.resolve import STOP, ShareClassRef, resolve
+from app.router import MetricRequest, RouteDecision, route_question
+from app.search import hybrid_search
+from app.templates import execute_template
+
+ANSWER_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "claims": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "text": {"type": "string"},
+                    "fact_ids": {"type": "array", "items": {"type": "integer"}},
+                    "passage_ids": {"type": "array", "items": {"type": "integer"}},
+                    "kind": {
+                        "type": "string",
+                        "enum": ["fact", "text", "computed", "correction", "confirmation"],
+                    },
+                },
+                "required": ["text", "fact_ids", "passage_ids", "kind"],
+            },
+        },
+        "premise_check": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "false_premise": {"type": "boolean"},
+                "stated": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "correct_fact_id": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+            },
+            "required": ["false_premise", "stated", "correct_fact_id"],
+        },
+        "declined_part": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+    },
+    "required": ["claims", "premise_check", "declined_part"],
+}
+
+
+def answer_question(question: str, conn: Connection | None = None, llm=None) -> dict:
+    """Run the pipeline. A missing client uses OpenAI, which falls back when it is down."""
+    started = time.perf_counter()
+    client = llm if llm is not None else OpenAIClient()
+    own_connection = conn is None
+    if own_connection:
+        from app.db import get_engine
+
+        conn = get_engine().connect()
+    try:
+        result = _run(question, conn, client, started)
+        _persist(conn, question, result)
+        conn.commit()
+        return result
+    finally:
+        if own_connection:
+            conn.close()
+
+
+def finish(
+    question: str,
+    decision: RouteDecision,
+    facts: list[dict],
+    passages: list[dict],
+    llm=None,
+    min_score: float | None = None,
+    uncovered: list[str] | None = None,
+) -> dict:
+    """Gates and generation once evidence has already been fetched. Tests call this directly."""
+    threshold = get_settings().g4_min_score if min_score is None else min_score
+    timings = {"route": 0, "resolve": 0, "evidence": 0, "g4": 0, "generate": 0, "gates": 0}
+    if uncovered:
+        return _insufficient(decision, "fund not covered", facts, passages, timings, threshold)
+    passed, reason = g4_check(decision, facts, passages, threshold)
+    timings["g4"] = 0
+    if not passed:
+        return _insufficient(decision, reason, facts, passages, timings, threshold)
+    model = "fallback"
+    tokens = {"prompt": 0, "completion": 0}
+    declined = None
+    try:
+        if llm is None:
+            raise LLMUnavailable("no client")
+        started = time.perf_counter()
+        generated = llm.complete(
+            name="answer",
+            schema=ANSWER_SCHEMA,
+            system=load_prompt("answer.txt"),
+            user=_evidence_prompt(question, decision, facts, passages),
+        )
+        timings["generate"] = int((time.perf_counter() - started) * 1000)
+        claims = list(generated.data.get("claims") or [])
+        declined = generated.data.get("declined_part")
+        model = generated.model
+        tokens = {"prompt": generated.prompt_tokens, "completion": generated.completion_tokens}
+        status = "answered"
+    except LLMUnavailable:
+        claims = fallback_claims(decision.route, facts, passages)
+        declined = "This does not recommend a fund." if decision.asks_recommendation else None
+        status = "answered_fallback"
+        timings["generate"] = 0
+    claims = _mark_rounded(claims, facts)
+    gated = apply_gates(claims, facts, passages) if status == "answered" else _accept_fallback(claims)
+    timings["gates"] = 0
+    if status == "answered" and gated["removed"]:
+        blocked = _insufficient(decision, gated["removed"], facts, passages, timings, threshold, model=model)
+        blocked["gates"]["g1"] = gated["gates"]["g1"]
+        blocked["gates"]["g2"] = gated["gates"]["g2"]
+        blocked["gates"]["g4"] = {"pass": True, "reason": "pass"}
+        return blocked
+    answer_claims = gated["claims"]
+    if decision.asks_recommendation:
+        status = "declined"
+    return _pack(
+        status=status,
+        decision=decision,
+        claims=answer_claims,
+        facts=facts,
+        passages=passages,
+        gates=gated["gates"],
+        timings=timings,
+        model=model,
+        declined=declined,
+        tokens=tokens,
+        g4_reason=reason,
+    )
+
+
+def g4_check(decision: RouteDecision, facts: list[dict], passages: list[dict], min_score: float) -> tuple[bool, str]:
+    """Number routes need a fact for every metric. Text routes need a strong passage."""
+    if decision.route in {"number", "mixed"}:
+        if not decision.metrics:
+            return False, "no metric requested"
+        covered = set()
+        for fact in facts:
+            covered.update(fact.get("metrics") or [])
+        for metric in decision.metrics:
+            if metric.template not in covered:
+                return False, f"no fact for {metric.template}"
+    if decision.route in {"text", "mixed"}:
+        if not passages or float(passages[0].get("score") or 0) < min_score:
+            return False, f"no passage scored at least {min_score}"
+    return True, "pass"
+
+
+def citation_lock(claims: list[dict], fact_ids: set[int], passage_ids: set[int]) -> tuple[list[dict], int]:
+    """Drop a claim that cites anything outside the evidence, or cites nothing."""
+    kept = []
+    dropped = 0
+    for claim in claims:
+        facts = [int(item) for item in claim.get("fact_ids") or []]
+        passages = [int(item) for item in claim.get("passage_ids") or []]
+        if not facts and not passages:
+            dropped += 1
+            continue
+        if any(item not in fact_ids for item in facts) or any(item not in passage_ids for item in passages):
+            dropped += 1
+            continue
+        kept.append(claim)
+    return kept, dropped
+
+
+def apply_gates(claims: list[dict], facts: list[dict], passages: list[dict]) -> dict:
+    """G1, then G2, then a no-op G3. The removal rule can void the whole answer."""
+    fact_ids = {int(fact["fact_id"]) for fact in facts if fact.get("fact_id") is not None}
+    passage_ids = {int(row["passage_id"]) for row in passages if row.get("passage_id") is not None}
+    after_g1, g1_dropped = citation_lock(claims, fact_ids, passage_ids)
+    g2_dropped = 0
+    kept = []
+    by_id = {fact["fact_id"]: fact for fact in facts if fact.get("fact_id") is not None}
+    for claim in after_g1:
+        probe = {**claim, "cited_fact_ids": [int(item) for item in claim.get("fact_ids") or []]}
+        probe["text"] = _without_passage_numbers(claim, passages)
+        passed, _failed = g2_check([probe], list(by_id.values()))
+        if passed:
+            kept.append(claim)
+        else:
+            g2_dropped += 1
+    removed = removal_reason(claims, kept)
+    return {
+        "claims": [] if removed else kept,
+        "removed": removed,
+        "gates": {
+            "g1": {"kept": len(after_g1), "dropped": g1_dropped},
+            "g2": {"kept": len(kept), "dropped": g2_dropped},
+            "g3": {"kept": len(kept), "dropped": 0},
+            "g4": {"pass": True, "reason": "pass"},
+        },
+    }
+
+
+def removal_reason(original: list[dict], kept: list[dict]) -> str | None:
+    """The first claim failing, or fewer than half the claims surviving, blocks the answer."""
+    if not original:
+        return "no claims"
+    kept_ids = {id(claim) for claim in kept}
+    if id(original[0]) not in kept_ids:
+        return "the first claim failed"
+    if len(kept) * 2 < len(original):
+        return "fewer than half the claims passed"
+    return None
+
+
+def fallback_claims(route: str, facts: list[dict], passages: list[dict]) -> list[dict]:
+    """Number routes become a cited table. Text routes become the top three excerpts."""
+    claims = []
+    if route in {"number", "mixed"}:
+        seen_cost: set[tuple] = set()
+        for fact in facts:
+            if fact.get("fact_id") is None:
+                continue
+            computation = fact.get("computation")
+            if computation:
+                key = tuple(int(item) for item in computation["fact_ids"])
+                if key not in seen_cost:
+                    seen_cost.add(key)
+                    claims.append(
+                        {
+                            "text": computation["text"],
+                            "fact_ids": list(key),
+                            "passage_ids": [],
+                            "kind": "computed",
+                        }
+                    )
+            if fact.get("metrics") == ["cost_at_amount"]:
+                continue
+            claims.append(
+                {
+                    "text": _fact_line(fact),
+                    "fact_ids": [int(fact["fact_id"])],
+                    "passage_ids": [],
+                    "kind": "fact",
+                }
+            )
+    if route in {"text", "mixed"}:
+        for row in passages[:3]:
+            claims.append(
+                {
+                    "text": f"{row.get('section')}: {_snippet(row.get('content') or '')}",
+                    "fact_ids": [],
+                    "passage_ids": [int(row["passage_id"])],
+                    "kind": "text",
+                }
+            )
+    return claims
+
+
+def format_value(fact: dict) -> str:
+    """Show a fact the way the filing presents it, such as 0.58% or $1,259."""
+    value = Decimal(fact["value"])
+    unit = (fact.get("unit") or "").lower()
+    tag = fact.get("tag") or ""
+    if tag == "cost_at_amount" or unit == "usd" or "example" in tag.lower():
+        rendered = f"${int(value):,}" if value == value.to_integral_value() else f"${value:,.2f}"
+    elif unit in {"pure", ""} and abs(value) <= 1:
+        places = max(0, _scale(value) - 2)
+        shown = (value * 100).quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+        rendered = f"{format(shown, 'f')}%"
+    else:
+        rendered = format(value, "f")
+    if dcml_is_finer_than_four(fact.get("dcml")):
+        return f"{rendered}{_ROUNDED}"
+    return rendered
+
+
+_ROUNDED = " (rounded in the SEC data)"
+
+
+def _mark_rounded(claims: list[dict], facts: list[dict]) -> list[dict]:
+    """Keep the rounding note on a cited value the model wrote without it."""
+    by_id = {int(fact["fact_id"]): fact for fact in facts if fact.get("fact_id") is not None}
+    marked = []
+    for claim in claims:
+        text = claim.get("text") or ""
+        for fact_id in claim.get("fact_ids") or []:
+            fact = by_id.get(int(fact_id))
+            if fact is None or not dcml_is_finer_than_four(fact.get("dcml")):
+                continue
+            shown = format_value(fact)
+            bare = shown.removesuffix(_ROUNDED)
+            if bare and f"{bare}{_ROUNDED}" not in text and bare in text:
+                text = text.replace(bare, shown, 1)
+        marked.append({**claim, "text": text})
+    return marked
+
+
+def _run(question: str, conn: Connection, llm, started: float) -> dict:
+    route_started = time.perf_counter()
+    decision = route_question(question, llm)
+    route_ms = int((time.perf_counter() - route_started) * 1000)
+    resolve_started = time.perf_counter()
+    refs, uncovered = _resolve_all(question, decision, conn)
+    resolve_ms = int((time.perf_counter() - resolve_started) * 1000)
+    evidence_started = time.perf_counter()
+    facts: list[dict] = []
+    passages: list[dict] = []
+    if refs and not uncovered:
+        if decision.route in {"number", "mixed"} or decision.asks_recommendation:
+            facts = _facts(conn, refs, _with_recommendation_metrics(decision))
+        if decision.route in {"text", "mixed"}:
+            passages = _passages(question, decision, refs, conn)
+    evidence_ms = int((time.perf_counter() - evidence_started) * 1000)
+    result = finish(
+        question,
+        decision,
+        facts,
+        passages,
+        llm,
+        uncovered=uncovered or ([] if refs else ["fund not covered"]),
+    )
+    result["tokens"]["prompt"] += decision.prompt_tokens
+    result["tokens"]["completion"] += decision.completion_tokens
+    result["timings_ms"]["route"] = route_ms
+    result["timings_ms"]["resolve"] = resolve_ms
+    result["timings_ms"]["evidence"] = evidence_ms
+    result["timings_ms"]["total"] = int((time.perf_counter() - started) * 1000)
+    result["reasoning_effort"] = reasoning_label()
+    return result
+
+
+def _resolve_all(question: str, decision: RouteDecision, conn: Connection) -> tuple[list[ShareClassRef], list[str]]:
+    mentions = decision.fund_mentions or [question]
+    refs: list[ShareClassRef] = []
+    uncovered = []
+    seen: set[str] = set()
+    for mention in mentions:
+        found = resolve(mention, conn)
+        if not found:
+            if _names_a_fund(mention):
+                uncovered.append(mention)
+            continue
+        for ref in found:
+            if ref.class_id not in seen:
+                seen.add(ref.class_id)
+                refs.append(ref)
+    if not refs and not uncovered:
+        return [], [question]
+    return refs, uncovered
+
+
+def _with_recommendation_metrics(decision: RouteDecision) -> RouteDecision:
+    """A recommendation still shows the named funds' expense ratios."""
+    if decision.metrics or not decision.asks_recommendation:
+        return decision
+    return replace(decision, metrics=[MetricRequest("expense_ratio")])
+
+
+def _without_passage_numbers(claim: dict, passages: list[dict]) -> str:
+    """Numbers copied from a cited passage are not checked against the fact table."""
+    text = claim.get("text") or ""
+    cited = {int(item) for item in claim.get("passage_ids") or []}
+    source = " ".join(
+        row.get("content") or ""
+        for row in passages
+        if row.get("passage_id") is not None and int(row["passage_id"]) in cited
+    )
+    if not source:
+        return text
+    flat = " ".join(source.split()).lower()
+    numbers, _years = extract_numbers(text)
+    for number in numbers:
+        raw = number.raw.lower()
+        if raw in flat or raw.replace(" ", "") in flat.replace(" ", ""):
+            text = text.replace(number.raw, " ")
+    return text
+
+
+def _names_a_fund(mention: str) -> bool:
+    words = re.findall(r"[A-Za-z0-9]+", mention or "")
+    return any(word.lower() not in STOP for word in words)
+
+
+def _facts(conn: Connection, refs: list[ShareClassRef], decision: RouteDecision) -> list[dict]:
+    by_class = {ref.class_id: ref for ref in refs}
+    collected: dict[int, dict] = {}
+    class_ids = list(by_class)
+    for metric in decision.metrics:
+        targets = [class_ids] if metric.template == "compare_classes_metric" else [[class_id] for class_id in class_ids]
+        for group in targets:
+            try:
+                rows = execute_template(
+                    conn,
+                    metric.template,
+                    class_id=group[0],
+                    class_ids=group,
+                    period=metric.period,
+                    amount=metric.amount,
+                    years=metric.years,
+                )
+            except (ValueError, KeyError, SQLAlchemyError):
+                rows = []
+            for row in rows:
+                ref = by_class.get(row.get("class_id") or group[0])
+                if row.get("tag") == "cost_at_amount":
+                    _absorb_cost(collected, row, metric.template, ref)
+                    continue
+                _keep_fact(collected, row, metric.template, ref)
+    return list(collected.values())
+
+
+def _keep_fact(collected: dict, row: dict, template: str, ref: ShareClassRef | None) -> None:
+    fact_id = row.get("fact_id")
+    if fact_id is None or row.get("value") is None:
+        return
+    fact_id = int(fact_id)
+    existing = collected.get(fact_id)
+    if existing is None:
+        fact = dict(row)
+        fact["fact_id"] = fact_id
+        fact["metrics"] = [template]
+        if ref is not None:
+            fact["class_name"] = ref.class_name
+            fact["ticker"] = ref.ticker
+            fact["fund_name"] = ref.fund_name
+        collected[fact_id] = fact
+        return
+    if template not in existing["metrics"]:
+        existing["metrics"].append(template)
+
+
+def _absorb_cost(collected: dict, row: dict, template: str, ref: ShareClassRef | None) -> None:
+    """Keep each formula input as its own fact and record the computed dollar beside them."""
+    if row.get("value") is None or not row.get("inputs"):
+        return
+    ids = []
+    for item in row["inputs"]:
+        fact_id = int(item["fact_id"])
+        ids.append(fact_id)
+        if fact_id not in collected:
+            collected[fact_id] = {
+                "fact_id": fact_id,
+                "tag": item["tag"],
+                "value": item["value"],
+                "unit": "pure",
+                "class_id": row.get("class_id"),
+                "period": None,
+                "accession_number": row.get("accession_number"),
+                "filed_at": row.get("filed_at"),
+                "metrics": [],
+                "class_name": ref.class_name if ref else None,
+                "ticker": ref.ticker if ref else None,
+                "fund_name": ref.fund_name if ref else None,
+            }
+        if template not in collected[fact_id]["metrics"]:
+            collected[fact_id]["metrics"].append(template)
+    primary = collected[int(row["fact_id"])]
+    years = str(row.get("period") or "").removesuffix("y")
+    primary["computation"] = {
+        "text": (
+            f"{primary.get('ticker') or ''} cost {format_value({'value': row['value'], 'unit': 'USD', 'tag': 'cost_at_amount'})} "
+            f"for {years} years before breakpoint discounts"
+        ).strip(),
+        "fact_ids": ids,
+    }
+
+
+def _passages(question: str, decision: RouteDecision, refs: list[ShareClassRef], conn: Connection) -> list[dict]:
+    conn.rollback()
+    query = decision.text_query or question
+    series_ids = [ref.series_id for ref in refs if ref.series_id]
+    hits = hybrid_search(query, k=5, series_ids=series_ids or None, conn=conn)
+    rows = []
+    for hit in hits:
+        tickers = sorted(
+            {ref.ticker for ref in refs if ref.ticker and ref.series_id == hit.series_id}
+        )
+        rows.append(
+            {
+                "passage_id": hit.passage_id,
+                "score": hit.score,
+                "series_id": hit.series_id,
+                "section": hit.section,
+                "content": hit.content,
+                "accession_number": hit.accession_number,
+                "filed_at": hit.filed_at,
+                "fund_name": hit.fund_name,
+                "ticker": ", ".join(tickers),
+            }
+        )
+    return rows
+
+
+def _evidence_prompt(question: str, decision: RouteDecision, facts: list[dict], passages: list[dict]) -> str:
+    lines = [f"Question: {question}", ""]
+    if decision.stated_numbers:
+        lines.append("Numbers the user stated:")
+        for item in decision.stated_numbers:
+            lines.append(f"- {item.get('value')} ({item.get('refers_to')})")
+        lines.append("")
+    lines.append("Facts:")
+    for index, fact in enumerate(facts, start=1):
+        lines.append(
+            f"{index}. fact {fact['fact_id']}: {fact.get('tag')} {format_value(fact)} "
+            f"class {fact.get('class_name') or ''} ticker {fact.get('ticker') or ''} "
+            f"period {fact.get('period') or ''} accession {fact.get('accession_number') or ''}"
+        )
+        if fact.get("computation"):
+            lines.append(fact["computation"]["text"])
+        if _return_after_load(fact, facts):
+            lines.append("The return is after the maximum sales charge.")
+    lines.append("")
+    lines.append("Passages:")
+    for row in passages:
+        lines.append(
+            f"passage {row['passage_id']} ({row.get('section')}): {_snippet(row.get('content') or '', 500)}"
+        )
+    return "\n".join(lines)
+
+
+def _return_after_load(fact: dict, facts: list[dict]) -> bool:
+    if fact.get("tag") != "AvgAnnlRtrPct":
+        return False
+    for other in facts:
+        if other.get("class_id") != fact.get("class_id"):
+            continue
+        if other.get("tag") not in {
+            "MaximumSalesChargeImposedOnPurchasesOverOfferingPrice",
+            "MaximumCumulativeSalesChargeOverOfferingPrice",
+        }:
+            continue
+        if Decimal(other["value"]) > 0:
+            return True
+    return False
+
+
+def _fact_line(fact: dict) -> str:
+    line = (
+        f"{fact.get('ticker') or fact.get('class_name') or ''} {fact.get('tag')} "
+        f"{fact.get('period') or ''} {format_value(fact)}"
+    ).strip()
+    if fact.get("tag") == "cost_at_amount":
+        line = f"{line} before breakpoint discounts"
+    if _return_after_load(fact, [fact]):
+        line = f"{line}. The return is after the maximum sales charge."
+    return " ".join(line.split())
+
+
+def _snippet(content: str, limit: int = 400) -> str:
+    collapsed = " ".join(content.split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 1].rstrip() + "…"
+
+
+def _accept_fallback(claims: list[dict]) -> dict:
+    return {
+        "claims": claims,
+        "removed": None,
+        "gates": {
+            "g1": {"kept": len(claims), "dropped": 0},
+            "g2": {"kept": len(claims), "dropped": 0},
+            "g3": {"kept": len(claims), "dropped": 0},
+            "g4": {"pass": True, "reason": "pass"},
+        },
+    }
+
+
+def _insufficient(decision, reason, facts, passages, timings, threshold, model: str = "fallback") -> dict:
+    gates = {
+        "g1": {"kept": 0, "dropped": 0},
+        "g2": {"kept": 0, "dropped": 0},
+        "g3": {"kept": 0, "dropped": 0},
+        "g4": {"pass": False, "reason": reason},
+    }
+    if reason not in {"fund not covered"} and reason.startswith("the first") or reason.startswith("fewer") or reason == "no claims":
+        gates["g4"] = {"pass": True, "reason": "pass"}
+    return _pack(
+        status="insufficient_evidence",
+        decision=decision,
+        claims=[],
+        facts=facts,
+        passages=passages,
+        gates=gates,
+        timings=timings,
+        model=model,
+        declined=None,
+        tokens={"prompt": 0, "completion": 0},
+        g4_reason=gates["g4"]["reason"],
+        note=reason,
+    )
+
+
+def _pack(status, decision, claims, facts, passages, gates, timings, model, declined, tokens, g4_reason, note: str = "") -> dict:
+    rendered = [_present_claim(claim, facts, passages) for claim in claims]
+    parts = [claim["text"] for claim in rendered if claim.get("text")]
+    if declined:
+        parts.append(str(declined))
+    if status == "insufficient_evidence":
+        body = "insufficient evidence" if not note or note == g4_reason else f"insufficient evidence: {note}"
+    else:
+        body = " ".join(parts).strip()
+    timings = {**timings, "total": timings.get("total", 0)}
+    return {
+        "status": status,
+        "route": decision.route,
+        "answer": body,
+        "claims": rendered,
+        "gates": gates,
+        "timings_ms": timings,
+        "model": model,
+        "prompt_version": PROMPT_VERSION,
+        "asks_recommendation": decision.asks_recommendation,
+        "evidence_fact_ids": [int(fact["fact_id"]) for fact in facts if fact.get("fact_id") is not None],
+        "evidence_passage_ids": [int(row["passage_id"]) for row in passages if row.get("passage_id") is not None],
+        "passages": passages,
+        "tokens": tokens,
+        "declined_part": declined,
+    }
+
+
+def _present_claim(claim: dict, facts: list[dict], passages: list[dict]) -> dict:
+    by_fact = {int(fact["fact_id"]): fact for fact in facts if fact.get("fact_id") is not None}
+    by_passage = {int(row["passage_id"]): row for row in passages if row.get("passage_id") is not None}
+    citations = []
+    for fact_id in claim.get("fact_ids") or []:
+        fact = by_fact.get(int(fact_id))
+        if fact is None:
+            continue
+        filed = fact.get("filed_at")
+        citations.append(
+            {
+                "type": "fact",
+                "fact_id": int(fact_id),
+                "tag": fact.get("tag"),
+                "value": format_value(fact),
+                "raw_value": format(Decimal(fact["value"]), "f"),
+                "class_name": fact.get("class_name"),
+                "ticker": fact.get("ticker"),
+                "accession": fact.get("accession_number"),
+                "filed": filed.isoformat() if hasattr(filed, "isoformat") else filed,
+            }
+        )
+    for passage_id in claim.get("passage_ids") or []:
+        row = by_passage.get(int(passage_id))
+        if row is None:
+            continue
+        citations.append(
+            {
+                "type": "passage",
+                "passage_id": int(passage_id),
+                "section": row.get("section"),
+                "snippet": _snippet(row.get("content") or ""),
+                "accession": row.get("accession_number"),
+                "fund": row.get("fund_name"),
+            }
+        )
+    return {
+        "text": claim.get("text") or "",
+        "kind": claim.get("kind") or "fact",
+        "citations": citations,
+    }
+
+
+def _scale(value: Decimal) -> int:
+    exponent = Decimal(value).as_tuple().exponent
+    if isinstance(exponent, str):
+        return 0
+    return max(0, -exponent)
+
+
+def _persist(conn: Connection, question: str, result: dict) -> None:
+    conn.rollback()
+    question_id = conn.execute(
+        text("INSERT INTO questions (text) VALUES (:text) RETURNING id"),
+        {"text": question},
+    ).scalar()
+    body = {
+        "answer": result["answer"],
+        "claims": result["claims"],
+        "gates": result["gates"],
+        "model": result["model"],
+        "prompt_version": result["prompt_version"],
+        "declined_part": result.get("declined_part"),
+        "tokens": result.get("tokens"),
+    }
+    answer_id = conn.execute(
+        text(
+            """
+            INSERT INTO answers (question_id, route, status, body, latency_ms)
+            VALUES (:question_id, :route, :status, CAST(:body AS jsonb), :latency_ms)
+            RETURNING id
+            """
+        ),
+        {
+            "question_id": question_id,
+            "route": result["route"],
+            "status": result["status"],
+            "body": json.dumps(body),
+            "latency_ms": result["timings_ms"].get("total"),
+        },
+    ).scalar()
+    for claim in result["claims"]:
+        for citation in claim.get("citations") or []:
+            fact_id = citation.get("fact_id")
+            passage_id = citation.get("passage_id")
+            if fact_id is None and passage_id is None:
+                continue
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO citations (answer_id, passage_id, fact_id)
+                    VALUES (:answer_id, :passage_id, :fact_id)
+                    """
+                ),
+                {"answer_id": answer_id, "passage_id": passage_id, "fact_id": fact_id},
+            )
+    audit = {
+        **result["timings_ms"],
+        "model": result["model"],
+        "prompt_version": result["prompt_version"],
+        "reasoning_effort": result.get("reasoning_effort"),
+    }
+    conn.execute(
+        text(
+            """
+            INSERT INTO audit_log (endpoint, question_id, timings_ms)
+            VALUES ('/v1/ask', :question_id, CAST(:timings AS jsonb))
+            """
+        ),
+        {"question_id": question_id, "timings": json.dumps(audit)},
+    )

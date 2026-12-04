@@ -8,6 +8,13 @@ from dataclasses import dataclass
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
+# Ordinary words that are also the first word of a fund name. A single token is
+# only treated as a fund name when it is not one of these.
+_NAME_SKIP = {
+    "about", "after", "best", "better", "first", "funds", "index", "john", "large",
+    "lord", "money", "other", "share", "small", "state", "stock", "their", "there",
+    "total", "value", "which", "world", "year", "years",
+}
 STOP = {
     "a", "an", "the", "of", "and", "or", "for", "to", "in", "on", "at", "is", "are",
     "was", "what", "whats", "how", "much", "does", "do", "did", "its", "it", "my",
@@ -35,6 +42,7 @@ class ShareClassRef:
     fund_name: str
     class_name: str
     is_main: bool
+    series_id: str | None = None
 
 
 def resolve(text: str, conn: Connection) -> list[ShareClassRef]:
@@ -65,7 +73,7 @@ def _by_ticker(conn: Connection, words: list[str]) -> list[ShareClassRef]:
         rows = conn.execute(
             text(
                 """
-                SELECT sc.class_id, sc.ticker, sc.name AS class_name, sc.is_main,
+                SELECT sc.class_id, sc.series_id, sc.ticker, sc.name AS class_name, sc.is_main,
                        funds.name AS fund_name
                 FROM share_classes sc
                 JOIN funds ON funds.series_id = sc.series_id
@@ -100,14 +108,46 @@ def _by_fund_name(conn: Connection, words: list[str]) -> list[dict]:
         )
         if rows:
             return _best_series(rows, text_words)
+    for token in name_tokens(words):
+        rows = list(
+            conn.execute(
+                text(
+                    """
+                    SELECT sc.class_id, sc.ticker, sc.name AS class_name, sc.class_type,
+                           sc.is_main, funds.series_id, funds.name AS fund_name,
+                           funds.main_class_id
+                    FROM funds
+                    JOIN share_classes sc ON sc.series_id = funds.series_id
+                    WHERE funds.name ILIKE :prefix ESCAPE '\\'
+                       OR funds.name ILIKE :exact ESCAPE '\\'
+                    ORDER BY funds.name, sc.class_id
+                    """
+                ),
+                {"prefix": _prefix(token), "exact": token},
+            ).mappings()
+        )
+        if rows:
+            return _best_series(rows, text_words)
     return []
+
+
+def name_tokens(words: list[str]) -> list[str]:
+    """Short tokens that can be a fund's first word, such as EUPAC, after the ticker miss."""
+    tokens = []
+    for word in words:
+        if not word.isalpha() or not 4 <= len(word) <= 5:
+            continue
+        if word.lower() in STOP or word.lower() in _NAME_SKIP:
+            continue
+        tokens.append(word)
+    return tokens
 
 
 def _by_class_word(conn: Connection, kinds: set[str]) -> list[ShareClassRef]:
     rows = conn.execute(
         text(
             """
-            SELECT sc.class_id, sc.ticker, sc.name AS class_name, sc.class_type,
+            SELECT sc.class_id, sc.series_id, sc.ticker, sc.name AS class_name, sc.class_type,
                    sc.is_main, funds.name AS fund_name
             FROM share_classes sc
             JOIN funds ON funds.series_id = sc.series_id
@@ -153,8 +193,15 @@ def _phrases(words: list[str]) -> list[str]:
 
 
 def _like(phrase: str) -> str:
-    escaped = phrase.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return f"%{escaped}%"
+    return f"%{_escape_like(phrase)}%"
+
+
+def _prefix(word: str) -> str:
+    return f"{_escape_like(word)} %"
+
+
+def _escape_like(phrase: str) -> str:
+    return phrase.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _class_kinds(text: str) -> set[str]:
@@ -187,4 +234,5 @@ def _ref(row: dict) -> ShareClassRef:
         fund_name=row["fund_name"],
         class_name=row["class_name"],
         is_main=bool(row["is_main"]),
+        series_id=row.get("series_id"),
     )

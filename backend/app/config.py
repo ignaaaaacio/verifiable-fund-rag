@@ -30,6 +30,8 @@ class Settings(BaseSettings):
 
     # Limits
     rate_limit_per_minute: int = 60
+    # Text-route gate: the top passage must reach this reciprocal-rank score.
+    g4_min_score: float = 0.015
 
 
 @lru_cache
