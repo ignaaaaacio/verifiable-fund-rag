@@ -9,28 +9,28 @@ not supported by the evidence.
 
 ## Status
 
-| Milestone | Target | State |
-| --- | --- | --- |
-| Scaffold (API, DB schema, CI) | Nov 24 | done |
-| M0 data spike | Nov 26 | script ready, run locally |
-| M1 data load + RR/OEF mapping | Nov 26 | not started |
-| FundQA-150 locked | Nov 28 | not started |
-| Progress report | Nov 29 | not started |
-| M3 MVP (Ask: number + text paths, gates G1/G2/G4) | Dec 1 | not started |
-| M4 Compare, Record, G3, cost calculator | Dec 4 | not started |
-| Evaluation + expert sessions | Dec 4–8 | not started |
-| Private presentation | TBD with advisor | not started |
+| Milestone | State |
+| --- | --- |
+| Scaffold (API, DB schema, CI) | done |
+| M0 data check (SEC release inspected, OEF taxonomy confirmed) | done |
+| M1 data loaded (100 funds, 213 share classes, 73 filings, 5,751 facts, 2,262 passages) | done |
+| M2 FundQA-150 drafted (45 dev, 105 test) | expert sign-off pending |
+| M3 MVP: hybrid search, 18 SQL templates, cost check, gates G1/G2/G4, `/v1/ask`, Ask screen | done |
+| M4 G3, Compare, Record, audit log, rate limiting, hosting, project web page | next |
+| M5 evaluation on the locked test set | pending |
+| M6 final report and demo | pending |
 
 ## Repository layout
 
 ```
 backend/            FastAPI app (Python 3.12)
+  app/              search, resolve, templates, costs, gates, llm, router, ask, prompts
   app/api/          REST routes under /v1
   tests/            pytest
-db/migrations/      SQL for Supabase Postgres + pgvector
-scripts/            data tools (sec_spike.py, loaders)
-eval/               FundQA-150 and evaluation runner (later)
-frontend/           React ask page
+db/migrations/      001_init.sql, 002_loader.sql, 003_fact_precision.sql
+scripts/            sec_spike, coverage, select_funds, load_funds, embed_passages, check_examples
+eval/               fund universe CSVs, fundqa_dev.csv, run_dev.py
+frontend/           React + Vite Ask screen
 docs/decisions/     architecture decision records (ADRs)
 ```
 
@@ -68,25 +68,53 @@ Then open http://localhost:5173.
 ## Set up the database (Supabase)
 
 1. Create a Supabase project.
-2. In the SQL editor, run `db/migrations/001_init.sql` (it enables `vector`).
+2. In the SQL editor, run `db/migrations/001_init.sql`, `002_loader.sql`, and
+   `003_fact_precision.sql` in that order. The first script enables `vector`.
 3. Copy the connection string (Settings → Database) into `DATABASE_URL` in `backend/.env`,
    using the `postgresql+psycopg://` prefix.
 
-## M0 data spike
+## Build the data and run the checks
 
-The SEC asks for a name and email in the User-Agent of every download, so run this on your own
-machine:
+SEC downloads have to run on your machine. A download needs your name and email in the
+User-Agent. To inspect one Risk/Return zip first:
+`python3 scripts/sec_spike.py --url <zip URL> --user-agent "Your Name your@email.com"`
+(or `--zip <file>` if you already downloaded it). That writes `reports/spike_report.md`.
+
+1. Select the funds. This needs the Risk/Return zips, an N-PORT zip for net assets, and
+   `reports/candidates.csv` from `python3 scripts/coverage.py --zip <rr zip> [--zip <rr zip> ...]`:
 
 ```bash
-python scripts/sec_spike.py --url <zip URL from the SEC Risk/Return data-set page> \
-    --user-agent "Your Name your@email.com"
-# or, after downloading the zip in a browser:
-python scripts/sec_spike.py --zip ~/Downloads/<file>.zip
+python3 scripts/select_funds.py \
+    --candidates reports/candidates.csv \
+    --rr-zip <rr zip> --rr-zip <rr zip> \
+    --nport-zip <nport zip>
 ```
 
-It writes `reports/spike_report.md`: the files and columns in the zip, the taxonomy versions
-(RR vs OEF), the fee, expense-example, return and risk tags it found, and how many funds and
-share classes have each. That report decides the RR/OEF mapping for the loader.
+2. Load the selected funds. `DATABASE_URL` is read through `backend/app/config.py`:
+
+```bash
+python3 scripts/load_funds.py --rr-zip <zip> --rr-zip <zip> \
+    --universe eval/fund_universe.csv --classes eval/share_classes.csv
+```
+
+3. Embed the passages (rows that already have a vector are skipped; `--all` re-embeds them):
+
+```bash
+python3 scripts/embed_passages.py
+```
+
+4. Check the cost examples. No flags. It writes `reports/cost_check.md`:
+
+```bash
+python3 scripts/check_examples.py
+```
+
+5. Run the development questions from the repo root. No flags. It uses the same database and
+   `OPENAI_API_KEY` as the API (it loads `backend/.env`) and writes `reports/dev_results.md`:
+
+```bash
+python3 eval/run_dev.py
+```
 
 ## Secrets
 
