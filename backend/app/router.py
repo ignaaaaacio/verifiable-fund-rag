@@ -12,7 +12,7 @@ from app.llm import LLMUnavailable
 from app.prompts import PROMPT_VERSION, load_prompt
 from app.templates import TEMPLATES
 
-NUMBER_MARKERS = ("fee", "ratio", "return", "load", "cost", "%")
+NUMBER_MARKERS = ("fee", "ratio", "return", "load", "cost", "%", "charge", "breakpoint", "waiver")
 # These ask for prospectus prose. "what" alone does not; a metric word still routes to number.
 TEXT_MARKERS = ("risk", "invest in", "strategy", "objective")
 _QUESTION_WORDS = ("what", "how", "why")
@@ -109,11 +109,14 @@ def route_question(question: str, llm=None) -> RouteDecision:
                 system=_system_prompt(),
                 user=question,
             )
-            return replace(
-                _from_model(result.data),
-                prompt_tokens=result.prompt_tokens,
-                completion_tokens=result.completion_tokens,
-                latency_ms=result.latency_ms,
+            return with_topic_metrics(
+                question,
+                replace(
+                    _from_model(result.data),
+                    prompt_tokens=result.prompt_tokens,
+                    completion_tokens=result.completion_tokens,
+                    latency_ms=result.latency_ms,
+                ),
             )
         except LLMUnavailable:
             pass
@@ -134,7 +137,9 @@ def route_by_rules(question: str) -> RouteDecision:
     else:
         route = "number"
     metrics = _metrics_for(lowered) if route in {"number", "mixed"} else []
-    return RouteDecision(
+    return with_topic_metrics(
+        question,
+        RouteDecision(
         route=route,
         fund_mentions=[question.strip()] if question.strip() else [],
         metrics=metrics,
@@ -142,6 +147,7 @@ def route_by_rules(question: str) -> RouteDecision:
         asks_recommendation=any(phrase in lowered for phrase in _RECOMMEND),
         stated_numbers=_stated(question or ""),
         source="rules",
+        ),
     )
 
 
@@ -200,13 +206,60 @@ def _from_model(data: dict) -> RouteDecision:
     )
 
 
+def with_topic_metrics(question: str, decision: RouteDecision) -> RouteDecision:
+    """Add the template a waiver, load, 12b-1, breakpoint, or stated figure needs."""
+    if decision.route not in {"number", "mixed"}:
+        return decision
+    lowered = (question or "").lower()
+    names = {metric.template for metric in decision.metrics}
+    extra: list[MetricRequest] = []
+
+    def add(name: str) -> None:
+        if name not in names:
+            names.add(name)
+            extra.append(MetricRequest(name))
+
+    if "waiver" in lowered or "reimbursement" in lowered:
+        add("fee_waiver")
+        add("expense_ratio")
+    if "12b-1" in lowered or "12b1" in lowered or "distribution and service" in lowered:
+        add("distribution_12b1_fee")
+    if "breakpoint" in lowered:
+        add("breakpoint_threshold")
+    elif any(phrase in lowered for phrase in ("front-end", "front end", "sales charge", "sales-charge")):
+        add("max_front_load")
+    if "management fee" in lowered:
+        add("management_fee")
+    if "expense ratio" in lowered or "operating expense" in lowered:
+        add("expense_ratio")
+    if re.search(r"\$\s*\d", question or "") and re.search(r"\b\d+\s*-?\s*years?\b", lowered):
+        add("expense_example")
+    if not extra:
+        return decision
+    return replace(decision, metrics=[*decision.metrics, *extra])
+
+
 def _metrics_for(lowered: str) -> list[MetricRequest]:
     metrics = []
     if "return" in lowered:
         metrics.append(MetricRequest("avg_annual_return"))
-    if any(marker in lowered for marker in ("ratio", "fee", "%")):
+    if "12b-1" in lowered or "12b1" in lowered:
+        metrics.append(MetricRequest("distribution_12b1_fee"))
+    elif "breakpoint" in lowered:
+        metrics.append(MetricRequest("breakpoint_threshold"))
+    elif "waiver" in lowered or "reimbursement" in lowered:
+        metrics.append(MetricRequest("fee_waiver"))
         metrics.append(MetricRequest("expense_ratio"))
-    if "load" in lowered:
+    elif any(phrase in lowered for phrase in ("front-end", "front end", "sales charge", "sales-charge")):
+        metrics.append(MetricRequest("max_front_load"))
+    if any(marker in lowered for marker in ("ratio", "%")) or (
+        "fee" in lowered and "12b-1" not in lowered and "12b1" not in lowered
+    ):
+        if not any(metric.template == "expense_ratio" for metric in metrics):
+            metrics.append(MetricRequest("expense_ratio"))
+    if "management fee" in lowered and not any(metric.template == "management_fee" for metric in metrics):
+        metrics.append(MetricRequest("management_fee"))
+    if "load" in lowered and not any(metric.template == "max_front_load" for metric in metrics):
         metrics.append(MetricRequest("max_front_load"))
     if "cost" in lowered:
         amount = _dollar(lowered)

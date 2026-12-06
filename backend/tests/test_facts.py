@@ -229,6 +229,18 @@ def test_g2_percent_dollar_and_missing_citation():
     assert "0.59%" in failed[0]["reasons"][0]
     passed, failed = g2_check([_claim("The cost is $1,259.", [2])], facts)
     assert passed and failed == []
+    million = [{"fact_id": 3, "value": Decimal("1000000"), "tag": "ExpenseBreakpointMinimumInvestmentRequiredAmount"}]
+    passed, failed = g2_check([_claim("Discounts start at $1,000,000.", [3])], million)
+    assert passed and failed == []
+    waiver = [{"fact_id": 4, "value": Decimal("-0.0013"), "tag": "FeeWaiverOrReimbursementOverAssets"}]
+    passed, failed = g2_check([_claim("The waiver is -0.13%.", [4])], waiver)
+    assert passed and failed == []
+    breakpoint = [{"fact_id": 5, "value": Decimal("50000"), "tag": "ExpenseBreakpointMinimumInvestmentRequiredAmount"}]
+    passed, failed = g2_check(
+        [_claim("Sales-charge discounts for the S&P 500 Index Fund start at $50,000.", [5])],
+        breakpoint,
+    )
+    assert passed and failed == []
     passed, failed = g2_check([_claim("The expense ratio is 0.58%.", [])], facts)
     assert not passed
     assert "cited fact" in failed[0]["reasons"][0]

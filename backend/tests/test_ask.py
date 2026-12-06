@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app.ask import citation_lock, finish, format_value, g4_check, removal_reason
+from app.ask import citation_lock, class_over_series, finish, format_value, g4_check, premise_claims, removal_reason
 from app.llm import LLMResult, LLMUnavailable, OpenAIClient
 from app.main import app
 from app.prompts import PROMPT_VERSION
@@ -222,6 +222,10 @@ def test_insufficient_evidence_counts_as_a_decline():
     assert module._is_decline("insufficient_evidence")
     assert not module._is_decline("answered")
     assert not module._is_decline("answered_fallback")
+    assert module._value_present("0.045", ["0.0450", "4.50%"])
+    assert module._value_present("0.004", ["0.0040"])
+    assert module._value_present("50000.0000", ["50000"])
+    assert not module._value_present("0.045", ["0.0375"])
 
 
 def test_missing_key_is_unavailable():
@@ -325,7 +329,9 @@ def test_correction_and_confirmation_pass_when_the_filed_number_is_copied():
         )),
     )
     assert result["status"] == "answered"
-    assert [claim["kind"] for claim in result["claims"]] == ["correction", "confirmation"]
+    kinds = [claim["kind"] for claim in result["claims"]]
+    assert "correction" in kinds
+    assert "confirmation" in kinds
     assert "0.58%" in result["answer"]
     assert result["model"] == "fake"
     assert result["prompt_version"] == PROMPT_VERSION
@@ -431,6 +437,75 @@ def test_citations_include_the_filing_cik():
     assert passage_cite["cik"] == "51931"
     assert passage_cite["text"] == "The fund invests primarily in Europe."
     assert passage_cite["filed"] == "2026-01-02"
+
+
+def test_stated_numbers_are_corrected_or_confirmed_at_filed_precision():
+    fee = {**_ratio("0.0060"), "fact_id": 2, "tag": "ManagementFeesOverAssets", "dcml": 4}
+    ratio = {**_ratio("0.0096"), "dcml": 4}
+    above = premise_claims("The fund charges a 1.30% management fee.", [fee])
+    below = premise_claims("The fund charges a 0.40% management fee.", [fee])
+    equal = premise_claims("The fund has an expense ratio of 0.96%.", [ratio])
+    rounded = premise_claims(
+        "The fund has an expense ratio of 0.96%.",
+        [{**ratio, "value": Decimal("0.00958"), "dcml": 4}],
+    )
+    assert above[0]["kind"] == "correction" and "not 1.30%" in above[0]["text"]
+    assert below[0]["kind"] == "correction" and "not 0.40%" in below[0]["text"]
+    assert equal[0]["kind"] == "confirmation"
+    assert rounded[0]["kind"] == "confirmation"
+    assert premise_claims("What is the expense ratio of AGTHX?", [ratio]) == []
+    result = finish(
+        "The fund charges a 1.30% management fee. What is the total expense ratio?",
+        _decision(),
+        [fee, ratio],
+        [],
+        Scripted(data=_answer(_claim("The expense ratio is 0.96%.", fact_ids=[1]))),
+    )
+    assert result["status"] == "answered"
+    assert result["claims"][0]["kind"] == "correction"
+    assert result["claims"][0]["citations"][0]["fact_id"] == 2
+    assert "0.96%" in result["claims"][1]["text"]
+
+
+def test_a_waiver_question_loads_the_waiver_and_both_ratios():
+    decision = route_by_rules(
+        "After fee waivers, what is the net expense ratio, and how large is the waiver?"
+    )
+    names = {metric.template for metric in decision.metrics}
+    assert "fee_waiver" in names
+    assert "expense_ratio" in names
+
+
+def test_mixed_route_answers_whichever_side_has_evidence():
+    passage = {
+        "passage_id": 7,
+        "score": 0.02,
+        "section": "principal_risk",
+        "content": "Below investment-grade securities risk.",
+        "accession_number": "A",
+        "fund_name": "Dodge & Cox Income Fund",
+    }
+    decision = RouteDecision(route="mixed", text_query="below investment grade")
+    result = finish(
+        "Can the fund hold below-investment-grade bonds, and what risk does that carry?",
+        decision,
+        [],
+        [passage],
+        Scripted(data=_answer(_claim("Below investment-grade securities risk.", passage_ids=[7], kind="text"))),
+    )
+    assert result["status"] == "answered"
+    assert result["gates"]["g4"]["pass"] is True
+    assert result["declined_part"] == "Not answered from a filed figure."
+    blocked = g4_check(decision, [], [{"passage_id": 1, "score": 0.001, "content": "x"}], 0.015)
+    assert blocked[0] is False
+
+
+def test_a_class_filing_replaces_the_series_value_even_when_it_is_zero():
+    series = {"tag": "MaximumSalesChargeImposedOnPurchasesOverOfferingPrice", "class_id": None, "value": Decimal("0.05"), "fact_id": 1}
+    filed_zero = {"tag": "MaximumSalesChargeImposedOnPurchasesOverOfferingPrice", "class_id": "C1", "value": Decimal("0"), "fact_id": 2}
+    assert [fact["fact_id"] for fact in class_over_series([series, filed_zero])] == [2]
+    assert class_over_series([series]) == [series]
+    assert format_value(filed_zero) == "0%"
 
 
 def test_empty_question_is_rejected():

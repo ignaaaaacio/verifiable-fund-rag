@@ -11,6 +11,7 @@ import json
 import math
 import os
 import sys
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -203,11 +204,27 @@ def _numbers_ok(row: dict, claims: list[dict]) -> bool | None:
 
 
 def _value_present(gold: str, cited: list[str]) -> bool:
-    target = gold.strip().lower().replace(",", "")
+    """Same filed number, including trailing zeros the database keeps."""
+    target = _plain_number(gold)
+    gold_number = _as_decimal(target)
     for value in cited:
-        if value.strip().lower().replace(",", "") == target:
+        plain = _plain_number(value)
+        if plain == target:
+            return True
+        if gold_number is not None and _as_decimal(plain) == gold_number:
             return True
     return False
+
+
+def _plain_number(value: str) -> str:
+    return value.strip().lower().replace(",", "").replace("$", "").replace("%", "")
+
+
+def _as_decimal(value: str) -> Decimal | None:
+    try:
+        return Decimal(value)
+    except InvalidOperation:
+        return None
 
 
 def _text_ok(row: dict, passages: list[dict]) -> bool | None:

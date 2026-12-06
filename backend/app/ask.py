@@ -121,6 +121,9 @@ def finish(
         status = "answered_fallback"
         timings["generate"] = 0
     claims = _mark_rounded(claims, facts)
+    claims = premise_claims(question, facts) + _waiver_claim(question, facts) + claims
+    if decision.route == "mixed" and reason != "pass" and not declined:
+        declined = _gap_note(reason)
     gated = apply_gates(claims, facts, passages) if status == "answered" else _accept_fallback(claims)
     timings["gates"] = 0
     if status == "answered" and gated["removed"]:
@@ -148,20 +151,50 @@ def finish(
 
 
 def g4_check(decision: RouteDecision, facts: list[dict], passages: list[dict], min_score: float) -> tuple[bool, str]:
-    """Number routes need a fact for every metric. Text routes need a strong passage."""
-    if decision.route in {"number", "mixed"}:
-        if not decision.metrics:
-            return False, "no metric requested"
-        covered = set()
-        for fact in facts:
-            covered.update(fact.get("metrics") or [])
-        for metric in decision.metrics:
-            if metric.template not in covered:
-                return False, f"no fact for {metric.template}"
-    if decision.route in {"text", "mixed"}:
-        if not passages or float(passages[0].get("score") or 0) < min_score:
-            return False, f"no passage scored at least {min_score}"
-    return True, "pass"
+    """Number routes need a fact for every metric. Text routes need a strong passage.
+
+    A mixed question passes when either side has evidence. The missing side is
+    named in the reason and later put in declined_part.
+    """
+    number_gap = _number_gap(decision, facts)
+    text_gap = _text_gap(decision, passages, min_score)
+    if decision.route == "mixed":
+        if number_gap and text_gap:
+            return False, number_gap
+        if number_gap or text_gap:
+            return True, number_gap or text_gap or "pass"
+        return True, "pass"
+    if decision.route == "number":
+        return (number_gap is None, number_gap or "pass")
+    return (text_gap is None, text_gap or "pass")
+
+
+def _number_gap(decision: RouteDecision, facts: list[dict]) -> str | None:
+    if decision.route not in {"number", "mixed"}:
+        return None
+    if not decision.metrics:
+        return "no metric requested"
+    covered = set()
+    for fact in facts:
+        covered.update(fact.get("metrics") or [])
+    for metric in decision.metrics:
+        if metric.template not in covered:
+            return f"no fact for {metric.template}"
+    return None
+
+
+def _text_gap(decision: RouteDecision, passages: list[dict], min_score: float) -> str | None:
+    if decision.route not in {"text", "mixed"}:
+        return None
+    if not passages or float(passages[0].get("score") or 0) < min_score:
+        return f"no passage scored at least {min_score}"
+    return None
+
+
+def _gap_note(reason: str) -> str:
+    if "passage" in reason:
+        return "Not answered from the prospectus text."
+    return "Not answered from a filed figure."
 
 
 def citation_lock(claims: list[dict], fact_ids: set[int], passage_ids: set[int]) -> tuple[list[dict], int]:
@@ -191,7 +224,7 @@ def apply_gates(claims: list[dict], facts: list[dict], passages: list[dict]) -> 
     by_id = {fact["fact_id"]: fact for fact in facts if fact.get("fact_id") is not None}
     for claim in after_g1:
         probe = {**claim, "cited_fact_ids": [int(item) for item in claim.get("fact_ids") or []]}
-        probe["text"] = _without_passage_numbers(claim, passages)
+        probe["text"] = _text_for_g2(claim, passages)
         passed, _failed = g2_check([probe], list(by_id.values()))
         if passed:
             kept.append(claim)
@@ -264,6 +297,166 @@ def fallback_claims(route: str, facts: list[dict], passages: list[dict]) -> list
                 }
             )
     return claims
+
+
+def class_over_series(facts: list[dict]) -> list[dict]:
+    """Drop a series-level row when the same tag is filed on the share class."""
+    class_tags = {fact.get("tag") for fact in facts if fact.get("class_id")}
+    return [fact for fact in facts if fact.get("class_id") or fact.get("tag") not in class_tags]
+
+
+def premise_claims(question: str, facts: list[dict]) -> list[dict]:
+    """Correct or confirm each figure the user stated, from the filed fact of that kind."""
+    claims = []
+    for figure in _stated_figures(question):
+        fact = _fact_for_figure(figure, facts)
+        if fact is None:
+            continue
+        shown = format_value(fact)
+        if _matches_filed(figure.value, fact):
+            text = f"The filing confirms {figure.label} of {shown}."
+            kind = "confirmation"
+        else:
+            text = f"The filing shows {figure.label} of {shown}, not {figure.raw}."
+            kind = "correction"
+        claims.append(
+            {
+                "text": text,
+                "fact_ids": [int(fact["fact_id"])],
+                "passage_ids": [],
+                "kind": kind,
+            }
+        )
+    return claims
+
+
+def _waiver_claim(question: str, facts: list[dict]) -> list[dict]:
+    """Cite the filed waiver and the net and gross ratios. The model must not invent the difference."""
+    lowered = (question or "").lower()
+    if "waiver" not in lowered and "reimbursement" not in lowered:
+        return []
+    by_tag: dict[str, dict] = {}
+    for fact in facts:
+        tag = fact.get("tag")
+        if tag and fact.get("fact_id") is not None and tag not in by_tag:
+            by_tag[tag] = fact
+    waiver = by_tag.get("FeeWaiverOrReimbursementOverAssets")
+    if waiver is None:
+        return []
+    parts = []
+    fact_ids = []
+    net = by_tag.get("NetExpensesOverAssets")
+    gross = by_tag.get("ExpensesOverAssets")
+    if net is not None:
+        parts.append(f"the net expense ratio is {format_value(net)}")
+        fact_ids.append(int(net["fact_id"]))
+    parts.append(f"the waiver is {format_value(waiver)}")
+    fact_ids.append(int(waiver["fact_id"]))
+    if gross is not None:
+        parts.append(f"the gross expense ratio is {format_value(gross)}")
+        fact_ids.append(int(gross["fact_id"]))
+    return [
+        {
+            "text": "The filing shows " + ", ".join(parts) + ".",
+            "fact_ids": fact_ids,
+            "passage_ids": [],
+            "kind": "fact",
+        }
+    ]
+
+
+class _Stated:
+    def __init__(self, raw: str, value: Decimal, tag: str, label: str) -> None:
+        self.raw = raw
+        self.value = value
+        self.tag = tag
+        self.label = label
+
+
+_DOLLAR = re.compile(r"\$(?P<whole>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<frac>\d+))?")
+_PERCENT = re.compile(r"(?P<whole>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<frac>\d+))?\s*%")
+_EXAMPLE_TAG = {
+    1: "ExpenseExampleYear01",
+    3: "ExpenseExampleYear03",
+    5: "ExpenseExampleYear05",
+    10: "ExpenseExampleYear10",
+}
+
+
+def _stated_figures(question: str) -> list[_Stated]:
+    figures = []
+    for match in _DOLLAR.finditer(question or ""):
+        sentence = _sentence(question, match.start(), match.end())
+        years = _horizon(sentence)
+        tag = _EXAMPLE_TAG.get(years or 10, "ExpenseExampleYear10")
+        label = f"{years or 10}-year expense example"
+        figures.append(_Stated(match.group(0), _amount(match), tag, label))
+    for match in _PERCENT.finditer(question or ""):
+        sentence = _sentence(question, match.start(), match.end())
+        tag, label = _percent_kind(sentence)
+        if not tag:
+            continue
+        figures.append(_Stated(match.group(0).strip(), _amount(match) / Decimal(100), tag, label))
+    return figures
+
+
+def _sentence(text: str, start_at: int, end_at: int) -> str:
+    start = max(text.rfind(mark, 0, start_at) for mark in ".?!")
+    end = len(text)
+    for mark in ".?!":
+        found = text.find(mark, end_at)
+        if found != -1:
+            end = min(end, found)
+    return text[start + 1 : end]
+
+
+def _horizon(sentence: str) -> int | None:
+    match = re.search(r"\b(1|3|5|10)\s*-?\s*years?\b", sentence.lower())
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def _percent_kind(sentence: str) -> tuple[str, str]:
+    text = sentence.lower()
+    if "management fee" in text:
+        return "ManagementFeesOverAssets", "management fee"
+    if "12b-1" in text or "12b1" in text or "distribution and service" in text:
+        return "DistributionAndService12b1FeesOverAssets", "12b-1 fee"
+    if "front-end" in text or "front end" in text or "sales charge" in text:
+        return "MaximumSalesChargeImposedOnPurchasesOverOfferingPrice", "front-end sales charge"
+    if "net expense" in text:
+        return "NetExpensesOverAssets", "net expense ratio"
+    if "expense" in text or "operating" in text:
+        return "ExpensesOverAssets", "expense ratio"
+    return "", ""
+
+
+def _amount(match: re.Match) -> Decimal:
+    whole = match.group("whole").replace(",", "")
+    frac = match.group("frac")
+    if frac:
+        return Decimal(f"{whole}.{frac}")
+    return Decimal(whole)
+
+
+def _fact_for_figure(figure: _Stated, facts: list[dict]) -> dict | None:
+    rows = [fact for fact in facts if fact.get("tag") == figure.tag and fact.get("fact_id") is not None]
+    classed = [fact for fact in rows if fact.get("class_id")]
+    chosen = classed or rows
+    return chosen[0] if chosen else None
+
+
+def _matches_filed(stated: Decimal, fact: dict) -> bool:
+    filed = Decimal(fact["value"])
+    dcml = fact.get("dcml")
+    if dcml is None:
+        return stated == filed
+    places = int(dcml)
+    if places < 0 or places >= 32767:
+        return stated == filed
+    quant = Decimal(1).scaleb(-places)
+    return filed.quantize(quant, rounding=ROUND_HALF_UP) == stated.quantize(quant, rounding=ROUND_HALF_UP)
 
 
 def format_value(fact: dict) -> str:
@@ -366,6 +559,14 @@ def _with_recommendation_metrics(decision: RouteDecision) -> RouteDecision:
     return replace(decision, metrics=[MetricRequest("expense_ratio")])
 
 
+def _text_for_g2(claim: dict, passages: list[dict]) -> str:
+    """Drop passage quotes, and the user's contradicted figure, before G2."""
+    text = _without_passage_numbers(claim, passages)
+    if claim.get("kind") == "correction" and ", not " in text:
+        text = text.rsplit(", not ", 1)[0].rstrip() + "."
+    return text
+
+
 def _without_passage_numbers(claim: dict, passages: list[dict]) -> str:
     """Numbers copied from a cited passage are not checked against the fact table."""
     text = claim.get("text") or ""
@@ -416,7 +617,7 @@ def _facts(conn: Connection, refs: list[ShareClassRef], decision: RouteDecision)
                     _absorb_cost(collected, row, metric.template, ref)
                     continue
                 _keep_fact(collected, row, metric.template, ref)
-    return list(collected.values())
+    return class_over_series(list(collected.values()))
 
 
 def _keep_fact(collected: dict, row: dict, template: str, ref: ShareClassRef | None) -> None:
@@ -511,9 +712,9 @@ def _evidence_prompt(question: str, decision: RouteDecision, facts: list[dict], 
             lines.append(f"- {item.get('value')} ({item.get('refers_to')})")
         lines.append("")
     lines.append("Facts:")
-    for index, fact in enumerate(facts, start=1):
+    for fact in facts:
         lines.append(
-            f"{index}. fact {fact['fact_id']}: {fact.get('tag')} {format_value(fact)} "
+            f"fact {fact['fact_id']}: {fact.get('tag')} {format_value(fact)} "
             f"class {fact.get('class_name') or ''} ticker {fact.get('ticker') or ''} "
             f"period {fact.get('period') or ''} accession {fact.get('accession_number') or ''}"
         )

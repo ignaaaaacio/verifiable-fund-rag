@@ -20,10 +20,12 @@ from app.costs import (
 PERIOD = re.compile(r"\b(\d+(?:\.\d+)?)\s*-?\s*years?\b", re.IGNORECASE)
 FEE_LABEL = re.compile(r"\b12b-?1\b", re.IGNORECASE)
 NUMBER = re.compile(
-    r"\$(?P<dwhole>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<dfrac>\d+))?"
-    r"|(?P<pwhole>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<pfrac>\d+))?\s*%"
-    r"|(?P<owhole>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<ofrac>\d+))?"
+    r"(?P<dsign>-)?\$(?P<dwhole>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<dfrac>\d+))?"
+    r"|(?P<psign>-)?(?P<pwhole>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<pfrac>\d+))?\s*%"
+    r"|(?P<osign>-)?(?P<owhole>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<ofrac>\d+))?"
 )
+# "S&P 500" is a name, not a filed amount. The dollar or percent next to it still counts.
+_INDEX_NAME = re.compile(r"(?:S&P|Russell|MSCI|CRSP|NASDAQ)\s+$", re.IGNORECASE)
 RATIO_TAGS = (NET, GROSS)
 
 
@@ -82,12 +84,20 @@ def extract_numbers(text: str) -> tuple[list[FoundNumber], list[int]]:
     found = []
     for match in NUMBER.finditer(stripped):
         if match.group("dwhole") is not None:
-            found.append(FoundNumber(match.group(0), _decimal(match.group("dwhole"), match.group("dfrac")), "dollar"))
+            found.append(FoundNumber(match.group(0), _signed(match.group("dsign"), _decimal(match.group("dwhole"), match.group("dfrac"))), "dollar"))
         elif match.group("pwhole") is not None:
-            found.append(FoundNumber(match.group(0), _decimal(match.group("pwhole"), match.group("pfrac")), "percent"))
+            found.append(FoundNumber(match.group(0), _signed(match.group("psign"), _decimal(match.group("pwhole"), match.group("pfrac"))), "percent"))
+        elif _INDEX_NAME.search(stripped[: match.start()]):
+            continue
         else:
-            found.append(FoundNumber(match.group(0), _decimal(match.group("owhole"), match.group("ofrac")), "plain"))
+            found.append(FoundNumber(match.group(0), _signed(match.group("osign"), _decimal(match.group("owhole"), match.group("ofrac"))), "plain"))
     return found, years
+
+
+def _signed(sign: str | None, value: Decimal) -> Decimal:
+    if sign == "-":
+        return -value
+    return value
 
 
 def _decimal(whole: str, frac: str | None) -> Decimal:
