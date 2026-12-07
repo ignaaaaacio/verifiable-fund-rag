@@ -1,6 +1,7 @@
 """Hosted smoke test, against stand-in responses. No network."""
 
 import json
+import ssl
 import sys
 from pathlib import Path
 
@@ -35,7 +36,7 @@ class _Body:
 def _install(monkeypatch, answers):
     calls = []
 
-    def fake_open(request, timeout):
+    def fake_open(request, timeout, context=None):
         calls.append((request.full_url, request.method, timeout))
         if request.full_url.endswith("/v1/health"):
             return _Body(
@@ -51,6 +52,12 @@ def _install(monkeypatch, answers):
 
     monkeypatch.setattr(smoke_hosted.urllib.request, "urlopen", fake_open)
     return calls
+
+
+def test_ssl_context_uses_a_certificate_file_that_exists():
+    context = smoke_hosted._ssl_context()
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.get_ca_certs()
 
 
 def test_examples_match_the_ask_screen():
@@ -93,7 +100,7 @@ def test_a_failed_ask_exits_nonzero(capsys, monkeypatch):
 
 
 def test_degraded_health_exits_before_the_questions(capsys, monkeypatch):
-    def fake_open(request, timeout):
+    def fake_open(request, timeout, context=None):
         return _Body({"status": "degraded", "database": False, "llm_configured": False, "model": ""})
 
     monkeypatch.setattr(smoke_hosted.urllib.request, "urlopen", fake_open)

@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -35,7 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     failed = 0
 
     started = time.perf_counter()
-    code, body = _open(f"{base}/v1/health", None, HEALTH_TIMEOUT)
+    code, body, reason = _open(f"{base}/v1/health", None, HEALTH_TIMEOUT)
     elapsed = (time.perf_counter() - started) * 1000
     if _health_ok(code, body):
         print(
@@ -45,19 +47,19 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         failed += 1
-        print(f"FAILED health HTTP {code} {elapsed:.0f}ms")
+        print(f"FAILED health HTTP {code}{_detail(code, reason)} {elapsed:.0f}ms")
         return 1
 
     for question in EXAMPLES:
         started = time.perf_counter()
-        code, body = _open(f"{base}/v1/ask", {"question": question}, ASK_TIMEOUT)
+        code, body, reason = _open(f"{base}/v1/ask", {"question": question}, ASK_TIMEOUT)
         elapsed = (time.perf_counter() - started) * 1000
         if code == 200 and body is not None and "status" in body:
             count = _citations(body)
             print(f"{body['status']:22} citations={count:<3} {elapsed:.0f}ms  {question}")
         else:
             failed += 1
-            print(f"FAILED HTTP {code:<14} {elapsed:.0f}ms  {question}")
+            print(f"FAILED HTTP {code:<14}{_detail(code, reason)} {elapsed:.0f}ms  {question}")
     return 1 if failed else 0
 
 
@@ -74,7 +76,33 @@ def _citations(body: dict) -> int:
     return total
 
 
-def _open(url: str, payload: dict | None, timeout: float) -> tuple[int, dict | None]:
+def _detail(code: int, reason: str) -> str:
+    if code == 0 and reason:
+        return f" ({reason})"
+    return ""
+
+
+def _ssl_context() -> ssl.SSLContext:
+    """A context whose CA file exists.
+
+    python.org builds on macOS leave the default OpenSSL cert path empty, so
+    urlopen fails before the request is sent. The system bundle is used instead.
+    """
+    paths = ssl.get_default_verify_paths()
+    candidates = (
+        paths.cafile,
+        paths.openssl_cafile,
+        "/etc/ssl/cert.pem",
+        "/private/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+    )
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            return ssl.create_default_context(cafile=candidate)
+    return ssl.create_default_context()
+
+
+def _open(url: str, payload: dict | None, timeout: float) -> tuple[int, dict | None, str]:
     data = None if payload is None else json.dumps(payload).encode()
     headers = {"Accept": "application/json"}
     if data is not None:
@@ -86,20 +114,20 @@ def _open(url: str, payload: dict | None, timeout: float) -> tuple[int, dict | N
         method="GET" if data is None else "POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with urllib.request.urlopen(request, timeout=timeout, context=_ssl_context()) as response:
             raw = response.read()
             code = response.status
     except urllib.error.HTTPError as exc:
-        return exc.code, None
-    except urllib.error.URLError:
-        return 0, None
+        return exc.code, None, ""
+    except urllib.error.URLError as exc:
+        return 0, None, str(exc.reason)
     try:
         parsed = json.loads(raw.decode())
     except json.JSONDecodeError:
-        return code, None
+        return code, None, ""
     if not isinstance(parsed, dict):
-        return code, None
-    return code, parsed
+        return code, None, ""
+    return code, parsed, ""
 
 
 if __name__ == "__main__":

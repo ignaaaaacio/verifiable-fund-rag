@@ -122,8 +122,8 @@ python3 eval/run_dev.py
 
 The two public URLs are filled in after the first deploy. Leave the placeholders until then:
 
-- Ask screen: _(Vercel URL)_
-- API: _(Render URL)_
+- Ask screen: https://verifiable-fund-rag.vercel.app
+- API: https://fundrag-api.onrender.com
 
 ### Render (API)
 
