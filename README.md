@@ -28,7 +28,7 @@ backend/            FastAPI app (Python 3.12)
   app/api/          REST routes under /v1
   tests/            pytest
 db/migrations/      001_init.sql, 002_loader.sql, 003_fact_precision.sql
-scripts/            sec_spike, coverage, select_funds, load_funds, embed_passages, check_examples
+scripts/            sec_spike, coverage, select_funds, load_funds, embed_passages, check_examples, smoke_hosted
 eval/               fund universe CSVs, fundqa_dev.csv, run_dev.py
 frontend/           React + Vite Ask screen
 docs/decisions/     architecture decision records (ADRs)
@@ -70,8 +70,10 @@ Then open http://localhost:5173.
 1. Create a Supabase project.
 2. In the SQL editor, run `db/migrations/001_init.sql`, `002_loader.sql`, and
    `003_fact_precision.sql` in that order. The first script enables `vector`.
-3. Copy the connection string (Settings → Database) into `DATABASE_URL` in `backend/.env`,
-   using the `postgresql+psycopg://` prefix.
+3. Copy the **Session pooler** connection string into `DATABASE_URL` in `backend/.env`.
+   In Supabase choose Connect, then Session pooler: host `*.pooler.supabase.com`, port 5432,
+   and the `postgresql+psycopg://` prefix. The direct host `db.<project>.supabase.co` is
+   IPv6-only, so Render cannot reach it.
 
 ## Build the data and run the checks
 
@@ -116,6 +118,43 @@ python3 scripts/check_examples.py
 python3 eval/run_dev.py
 ```
 
+## Hosted demo
+
+The two public URLs are filled in after the first deploy. Leave the placeholders until then:
+
+- Ask screen: _(Vercel URL)_
+- API: _(Render URL)_
+
+### Render (API)
+
+`render.yaml` is the Blueprint for one web service.
+
+- Root directory `backend`, Python 3.12, plan **Standard (2 GB)**. The free plan sleeps and is too small for the 20-user load test.
+- Build: `pip install -r requirements.txt && python -c "from app.embed import warm_up; warm_up()"`. `warm_up()` downloads bge-small-en-v1.5 during the build.
+- `FASTEMBED_CACHE_PATH` is `.cache/fastembed` inside the service, so those files are part of the deploy and are not fetched again on the first request.
+- Start: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
+- Health check path: `/v1/health`.
+
+Enter these in the Render dashboard. The blueprint marks them `sync: false`, so the values never go in the file: `DATABASE_URL`, `OPENAI_API_KEY`, `CORS_ORIGINS`, `LLM_MODEL`, `G4_MIN_SCORE`, `ENVIRONMENT`.
+
+`DATABASE_URL` has to be the Supabase **Session pooler** string (Connect → Session pooler, port 5432, host `*.pooler.supabase.com`) with the `postgresql+psycopg://` prefix. Render cannot use the direct connection, which is IPv6-only.
+
+### Vercel (Ask screen)
+
+Create the project with root directory `frontend`. `frontend/vercel.json` sets the rest: framework Vite, build `npm run build`, output `dist`.
+
+Set `VITE_API_URL` to the Render service origin, with no path. Vite reads it at build time, so change the variable and redeploy the site if the API URL changes.
+
+After that deploy, set `CORS_ORIGINS` on Render to the Vercel origin (for example `https://<project>.vercel.app`) and redeploy the API. `http://localhost:5173` stays allowed.
+
+### Check the hosted API
+
+```bash
+python3 scripts/smoke_hosted.py --api https://<render-url>
+```
+
+This calls `/v1/health`, then `/v1/ask` with the four example questions, and prints status, citation count, and time for each. It exits non-zero if health is not ok or any call fails. The recommendation question is expected to come back declined; that is still a successful call.
+
 ## Secrets
 
-Never commit `.env`. It is in `.gitignore`. CI does not need any secrets yet.
+Never commit `.env`, a database URL, or an API key. Render and Vercel values stay in those dashboards. `.env` is in `.gitignore`. CI does not need any secrets yet.

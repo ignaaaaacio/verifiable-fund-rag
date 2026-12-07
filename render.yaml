@@ -1,0 +1,27 @@
+# Render Blueprint. Secret values are entered in the dashboard, not in this file.
+services:
+  - type: web
+    name: fundrag-api
+    runtime: python
+    plan: standard
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt && python -c "from app.embed import warm_up; warm_up()"
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /v1/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: FASTEMBED_CACHE_PATH
+        value: .cache/fastembed
+      - key: DATABASE_URL
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: LLM_MODEL
+        sync: false
+      - key: G4_MIN_SCORE
+        sync: false
+      - key: ENVIRONMENT
+        sync: false

@@ -3,14 +3,35 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Sequence
+from pathlib import Path
 
 from app.config import get_settings
 
 # bge query prefix. Passages are embedded without it.
 QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+# Fastembed reads this. A relative value is resolved inside the backend directory.
+CACHE_ENV = "FASTEMBED_CACHE_PATH"
 
 _model = None
+
+
+def cache_dir() -> Path:
+    """Folder for the embedding files. Created if it is missing.
+
+    An absolute ``FASTEMBED_CACHE_PATH`` is used as given. A relative one, and the
+    default ``.cache/fastembed``, are resolved from the backend directory so the
+    build and the running service share the same files.
+    """
+    raw = os.environ.get(CACHE_ENV, "").strip()
+    backend = Path(__file__).resolve().parents[1]
+    path = Path(raw) if raw else Path(".cache") / "fastembed"
+    if not path.is_absolute():
+        path = backend / path
+    path.mkdir(parents=True, exist_ok=True)
+    os.environ[CACHE_ENV] = str(path)
+    return path
 
 
 def get_model():
@@ -19,8 +40,14 @@ def get_model():
     if _model is None:
         from fastembed import TextEmbedding
 
-        _model = TextEmbedding(model_name=get_settings().embedding_model)
+        folder = cache_dir()
+        _model = TextEmbedding(model_name=get_settings().embedding_model, cache_dir=str(folder))
     return _model
+
+
+def warm_up() -> None:
+    """Load bge-small once so its files are downloaded before the first request."""
+    get_model()
 
 
 def normalize(values: Sequence[float]) -> list[float]:
