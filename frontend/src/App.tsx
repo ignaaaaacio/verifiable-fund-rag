@@ -129,6 +129,7 @@ export default function App() {
   const [question, setQuestion] = useState("")
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<number | null | "network">(null)
+  const [errorDetail, setErrorDetail] = useState<string | null>(null)
   const [result, setResult] = useState<AskResponse | null>(null)
   const [recent, setRecent] = useState<string[]>([])
 
@@ -138,13 +139,19 @@ export default function App() {
     setQuestion(asked.slice(0, 500))
     setLoading(true)
     setError(null)
+    setErrorDetail(null)
     setResult(null)
     try {
       const body = await askQuestion(asked)
       setResult(body)
       setRecent((current) => [asked, ...current.filter((item) => item !== asked)].slice(0, 5))
     } catch (caught) {
-      setError(caught instanceof AskError ? (caught.status ?? "network") : "network")
+      if (caught instanceof AskError) {
+        setError(caught.status ?? "network")
+        setErrorDetail(caught.detail)
+      } else {
+        setError("network")
+      }
     } finally {
       setLoading(false)
     }
@@ -225,7 +232,9 @@ export default function App() {
         <p className="error" role="alert">
           {error === "network"
             ? "Could not reach the API."
-            : `The request failed (HTTP ${error}).`}
+            : error === 503
+              ? errorDetail || "The fund database is temporarily unavailable. Please try again."
+              : `The request failed (HTTP ${error}).`}
         </p>
       ) : null}
 

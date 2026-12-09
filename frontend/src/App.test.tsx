@@ -193,4 +193,24 @@ describe("ask screen", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("HTTP 500")
     expect(box).toHaveValue("What is the expense ratio of AGTHX?")
   })
+
+  it("shows the database message on 503 and keeps the question", async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetch).mockResolvedValue({
+      ok: false,
+      status: 503,
+      json: async () => ({
+        error: "database_unavailable",
+        message: "The fund database is temporarily unavailable. Please try again.",
+      }),
+    } as Response)
+    render(<App />)
+    const box = screen.getByLabelText("Question")
+    await user.type(box, "What is the expense ratio of AGTHX?")
+    await user.click(screen.getByRole("button", { name: "Ask" }))
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "The fund database is temporarily unavailable. Please try again.",
+    )
+    expect(box).toHaveValue("What is the expense ratio of AGTHX?")
+  })
 })
