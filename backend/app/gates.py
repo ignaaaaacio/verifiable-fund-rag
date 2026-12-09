@@ -14,6 +14,7 @@ from app.costs import (
     GROSS,
     INITIAL,
     NET,
+    WAIVER,
     example_cost,
 )
 
@@ -26,6 +27,7 @@ NUMBER = re.compile(
 )
 # "S&P 500" is a name, not a filed amount. The dollar or percent next to it still counts.
 _INDEX_NAME = re.compile(r"(?:S&P|Russell|MSCI|CRSP|NASDAQ)\s+$", re.IGNORECASE)
+_INDEX_FOLLOW = re.compile(r"^\s+Index\b", re.IGNORECASE)
 RATIO_TAGS = (NET, GROSS)
 
 
@@ -87,7 +89,7 @@ def extract_numbers(text: str) -> tuple[list[FoundNumber], list[int]]:
             found.append(FoundNumber(match.group(0), _signed(match.group("dsign"), _decimal(match.group("dwhole"), match.group("dfrac"))), "dollar"))
         elif match.group("pwhole") is not None:
             found.append(FoundNumber(match.group(0), _signed(match.group("psign"), _decimal(match.group("pwhole"), match.group("pfrac"))), "percent"))
-        elif _INDEX_NAME.search(stripped[: match.start()]):
+        elif _INDEX_NAME.search(stripped[: match.start()]) or _INDEX_FOLLOW.match(stripped[match.end() :]):
             continue
         else:
             found.append(FoundNumber(match.group(0), _signed(match.group("osign"), _decimal(match.group("owhole"), match.group("ofrac"))), "plain"))
@@ -116,9 +118,11 @@ def _scale(value: Decimal) -> int:
 
 def _matches(number: FoundNumber, fact: dict) -> bool:
     fact_value = Decimal(fact["value"])
-    if number.kind == "percent":
-        return _same(number.value / Decimal(100), fact_value)
-    return _same(number.value, fact_value)
+    shown = number.value / Decimal(100) if number.kind == "percent" else number.value
+    # A waiver is filed as a negative ratio. "a waiver of 0.13%" is that magnitude.
+    if fact.get("tag") == WAIVER:
+        return _same(abs(shown), abs(fact_value))
+    return _same(shown, fact_value)
 
 
 def _same(shown: Decimal, fact: Decimal) -> bool:

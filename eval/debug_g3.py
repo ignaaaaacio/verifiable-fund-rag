@@ -33,8 +33,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MODEL_REPO = "Xenova/nli-deberta-v3-xsmall"
 MODEL_FILE = "onnx/model_quantized.onnx"
+MODEL_REPO = ""
 WINDOW_TOKENS = 350
 
 
@@ -67,7 +67,13 @@ from huggingface_hub import hf_hub_download  # noqa: E402
 from tokenizers import Tokenizer  # noqa: E402
 
 from app.ask import answer_question  # noqa: E402
+from app.config import get_settings  # noqa: E402
 from app.db import get_engine  # noqa: E402
+from app.nli import _onnx_repo  # noqa: E402
+
+_settings = get_settings()
+MODEL_REPO = _onnx_repo(_settings.nli_model)
+WINDOW_TOKENS = _settings.nli_window_tokens
 
 
 class Reference:

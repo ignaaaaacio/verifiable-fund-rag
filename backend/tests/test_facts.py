@@ -235,10 +235,30 @@ def test_g2_percent_dollar_and_missing_citation():
     waiver = [{"fact_id": 4, "value": Decimal("-0.0013"), "tag": "FeeWaiverOrReimbursementOverAssets"}]
     passed, failed = g2_check([_claim("The waiver is -0.13%.", [4])], waiver)
     assert passed and failed == []
+    passed, failed = g2_check([_claim("The fund has a waiver of 0.13%.", [4])], waiver)
+    assert passed and failed == []
+    other = [{"fact_id": 6, "value": Decimal("-0.0013"), "tag": "ExpensesOverAssets"}]
+    passed, failed = g2_check([_claim("The expense ratio is 0.13%.", [6])], other)
+    assert not passed
     breakpoint = [{"fact_id": 5, "value": Decimal("50000"), "tag": "ExpenseBreakpointMinimumInvestmentRequiredAmount"}]
     passed, failed = g2_check(
         [_claim("Sales-charge discounts for the S&P 500 Index Fund start at $50,000.", [5])],
         breakpoint,
+    )
+    assert passed and failed == []
+    compared = [
+        {"fact_id": 7, "value": Decimal("0.0001"), "tag": "ExpensesOverAssets"},
+        {"fact_id": 8, "value": Decimal("0.0004"), "tag": "ExpensesOverAssets"},
+    ]
+    passed, failed = g2_check(
+        [
+            _claim(
+                "Fidelity 500 Index Fund (FXAIX) has the lower expense ratio: 0.01%, "
+                "compared with 0.04% for Vanguard 500 Index Fund (VFIAX).",
+                [7, 8],
+            )
+        ],
+        compared,
     )
     assert passed and failed == []
     passed, failed = g2_check([_claim("The expense ratio is 0.58%.", [])], facts)

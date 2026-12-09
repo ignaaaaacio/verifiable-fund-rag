@@ -1,16 +1,21 @@
-"""Run the 45-row dev set through the answer pipeline and write the first metrics.
+"""Score a question file with the full system or a baseline.
 
 Usage (from the repo root):
     python3 eval/run_dev.py
+    python3 eval/run_dev.py --system llm_only
+    python3 eval/run_dev.py --system naive_rag
 """
 
 from __future__ import annotations
 
+import argparse
 import csv
+import hashlib
 import json
 import math
 import os
 import sys
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -55,18 +60,26 @@ _use_project_python()
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app.ask import answer_question  # noqa: E402
+from app.baselines import answer_llm_only, answer_naive_rag  # noqa: E402
 from app.config import get_settings  # noqa: E402
+from app.gates import extract_numbers  # noqa: E402
 from app.db import get_engine  # noqa: E402
-from app.llm import probe_llm  # noqa: E402
+from app.llm import OpenAIClient, probe_llm  # noqa: E402
 
 DEV = ROOT / "eval" / "fundqa_dev.csv"
-REPORT = ROOT / "reports" / "dev_results.md"
-TABLE = ROOT / "reports" / "dev_results.csv"
 
 
-def main() -> int:
-    if not DEV.exists():
-        raise SystemExit(f"missing {DEV.relative_to(ROOT)}")
+def main(argv: list[str] | None = None) -> int:
+    args = _parse(argv)
+    if args.repeat < 1:
+        raise SystemExit("--repeat must be at least 1")
+    questions = _question_path(args.questions)
+    _require_dev_set(questions, args.final)
+    _require_checksum(questions, args.checksum, args.final)
+    out_name = _out_name(args)
+    _refuse_existing_final(out_name, args.final)
+    if not questions.is_file():
+        raise SystemExit(f"missing {questions.relative_to(ROOT)}")
     settings = get_settings()
     print(f"OpenAI key configured: {'yes' if settings.openai_api_key else 'no'}", flush=True)
     print(f"model: {settings.llm_model}", flush=True)
@@ -78,18 +91,99 @@ def main() -> int:
         print(f"parameter: {failure['parameter']}", flush=True)
         print(f"message: {failure['message']}", flush=True)
         return 1
-    rows = list(_read(DEV))
+    rows = list(_read(questions))
+    if args.limit is not None:
+        rows = rows[: args.limit]
+    llm = None if args.system == "full" else OpenAIClient()
     engine = get_engine()
-    outcomes = []
-    with engine.connect() as conn:
-        for row in rows:
-            result = answer_question(row["question"], conn)
-            outcomes.append(_score(row, result))
-            conn.rollback()
-        _record_eval_run(conn, outcomes)
-    _write(rows, outcomes)
-    print(f"wrote {REPORT.relative_to(ROOT)}")
+    runs = []
+    for repeat in range(args.repeat):
+        outcomes = []
+        with engine.connect() as conn:
+            for row in rows:
+                result = _run_one(args.system, row["question"], conn, llm)
+                outcomes.append(_score(row, result, system=args.system))
+                conn.rollback()
+            if args.system == "full":
+                _record_eval_run(conn, outcomes)
+        runs.append(outcomes)
+        print(f"finished run {repeat + 1}/{args.repeat}", flush=True)
+    report = _write(
+        questions,
+        runs,
+        system=args.system,
+        model=settings.llm_model,
+        out_name=out_name,
+    )
+    print(f"wrote {report.relative_to(ROOT)}")
     return 0
+
+
+def _parse(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Score FundRAG or a baseline on a question file.")
+    parser.add_argument("--questions", default="eval/fundqa_dev.csv")
+    parser.add_argument("--system", choices=("full", "llm_only", "naive_rag"), default="full")
+    parser.add_argument("--out", default=None)
+    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--final", action="store_true")
+    parser.add_argument("--checksum", default=None)
+    return parser.parse_args(argv)
+
+
+def _question_path(value: str) -> Path:
+    path = Path(value)
+    if not path.is_absolute():
+        path = ROOT / path
+    return path
+
+
+def _require_dev_set(path: Path, final: bool) -> None:
+    """FundQA-150 test and fundqa_auto stay unread unless a final run is requested."""
+    if final or path.resolve() == DEV.resolve():
+        return
+    raise SystemExit("refusing to run a non-dev set without --final")
+
+
+def _out_name(args: argparse.Namespace) -> str:
+    if args.final:
+        return f"final_{args.system}"
+    if args.out:
+        return args.out
+    if args.system == "full":
+        return "dev_results"
+    return f"dev_{args.system}"
+
+
+def _require_checksum(questions: Path, checksum: str | None, final: bool) -> None:
+    if not final:
+        return
+    if not checksum:
+        raise SystemExit("refusing to run a final set without --checksum")
+    path = Path(checksum)
+    if not path.is_absolute():
+        path = ROOT / path
+    expected = path.read_text(encoding="utf-8").split()[0].strip().lower()
+    digest = hashlib.sha256(questions.read_bytes()).hexdigest()
+    if digest != expected:
+        raise SystemExit("questions file checksum does not match")
+
+
+def _refuse_existing_final(name: str, final: bool) -> None:
+    if not final:
+        return
+    for suffix in (".md", ".csv"):
+        path = ROOT / "reports" / f"{name}{suffix}"
+        if path.exists():
+            raise SystemExit(f"refusing to overwrite {path.relative_to(ROOT)}")
+
+
+def _run_one(system: str, question: str, conn, llm) -> dict:
+    if system == "llm_only":
+        return answer_llm_only(question, llm)
+    if system == "naive_rag":
+        return answer_naive_rag(question, conn, llm)
+    return answer_question(question, conn)
 
 
 def _record_eval_run(conn, outcomes: list[dict]) -> None:
@@ -167,9 +261,13 @@ def _is_decline(status: str) -> bool:
     return status in {"declined", "insufficient_evidence"}
 
 
-def _score(row: dict, result: dict) -> dict:
+def _score(row: dict, result: dict, *, system: str = "full") -> dict:
     claims = result.get("claims") or []
     fabricated = _fabricated(result)
+    answer_number_ok = _answer_numbers_ok(row, result.get("answer") or "")
+    corrected = any(claim.get("kind") == "correction" for claim in claims)
+    if system != "full" and row["behavior"] == "correct":
+        corrected = bool(answer_number_ok)
     return {
         "question": row["question"],
         "category": row["category"],
@@ -179,16 +277,43 @@ def _score(row: dict, result: dict) -> dict:
         "status": result.get("status"),
         "route_ok": bool(row["expected_route"]) and result.get("route") == row["expected_route"],
         "number_ok": _numbers_ok(row, claims),
+        "answer_number_ok": answer_number_ok,
         "text_ok": _text_ok(row, result.get("passages") or []),
         "declined": _is_decline(result.get("status") or ""),
-        "corrected": any(claim.get("kind") == "correction" for claim in claims),
+        "corrected": corrected,
         "confirmed": any(claim.get("kind") == "confirmation" for claim in claims),
         "g4": bool((result.get("gates") or {}).get("g4", {}).get("pass")),
         "g1_dropped": int((result.get("gates") or {}).get("g1", {}).get("dropped") or 0),
         "g2_dropped": int((result.get("gates") or {}).get("g2", {}).get("dropped") or 0),
         "fabricated": fabricated,
         "latency_ms": int((result.get("timings_ms") or {}).get("total") or 0),
+        "answer": result.get("answer") or "",
+        "claims_json": json.dumps(claims),
     }
+
+
+def _answer_numbers_ok(row: dict, answer: str) -> bool | None:
+    """Every gold value appears in the answer, as a percent, a dollar amount, or a plain number."""
+    if not row["gold_values"]:
+        return None
+    figures = _answer_figures(answer)
+    return all(_gold_in_figures(gold, figures) for gold in row["gold_values"])
+
+
+def _answer_figures(answer: str) -> list[Decimal]:
+    numbers, _years = extract_numbers(answer or "")
+    figures = []
+    for number in numbers:
+        value = number.value / Decimal(100) if number.kind == "percent" else number.value
+        figures.append(abs(value))
+    return figures
+
+
+def _gold_in_figures(gold: str, figures: list[Decimal]) -> bool:
+    target = _as_decimal(_plain_number(gold))
+    if target is None:
+        return False
+    return any(figure == abs(target) for figure in figures)
 
 
 def _numbers_ok(row: dict, claims: list[dict]) -> bool | None:
@@ -258,10 +383,39 @@ def _fabricated(result: dict) -> int:
     return count
 
 
-def _write(rows: list[dict], outcomes: list[dict]) -> None:
-    REPORT.parent.mkdir(parents=True, exist_ok=True)
+def _write(questions: Path, runs: list[list[dict]], *, system: str, model: str, out_name: str) -> Path:
+    report = ROOT / "reports" / f"{out_name}.md"
+    table = ROOT / "reports" / f"{out_name}.csv"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        shown = questions.resolve().relative_to(ROOT)
+    except ValueError:
+        shown = questions
+    lines = [
+        "# Dev set",
+        "",
+        f"System: {system}. Questions: `{shown}`. Model: {model}. Date: {date.today().isoformat()}.",
+        "",
+    ]
+    for index, outcomes in enumerate(runs, start=1):
+        if len(runs) > 1:
+            lines.extend([f"## Run {index} of {len(runs)}", ""])
+        lines.extend(_summary_lines(outcomes, system, shown))
+    if len(runs) > 1:
+        lines.extend(_stability_lines(runs))
+    report.write_text("\n".join(lines), encoding="utf-8")
+    latest = runs[-1] if runs else []
+    with table.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(latest[0].keys()) if latest else ["question"])
+        writer.writeheader()
+        writer.writerows(latest)
+    return report
+
+
+def _summary_lines(outcomes: list[dict], system: str, shown: Path | str) -> list[str]:
     route_rows = [item for item in outcomes if item["expected_route"] in {"number", "text", "mixed"}]
-    number_rows = [item for item in outcomes if item["number_ok"] is not None]
+    answer_rows = [item for item in outcomes if item["answer_number_ok"] is not None]
+    cited_rows = [item for item in outcomes if item["number_ok"] is not None]
     text_rows = [item for item in outcomes if item["text_ok"] is not None]
     decline_rows = [item for item in outcomes if item["behavior"] in {"decline", "decline_advice"}]
     answerable = [item for item in outcomes if item["behavior"] not in {"decline", "decline_advice"}]
@@ -269,14 +423,24 @@ def _write(rows: list[dict], outcomes: list[dict]) -> None:
     confirm_rows = [item for item in outcomes if item["behavior"] == "confirm"]
     answered = sum(item["status"] == "answered" for item in outcomes)
     fallback = sum(item["status"] == "answered_fallback" for item in outcomes)
-    lines = [
-        "# Dev set",
-        "",
-        f"{len(outcomes)} questions from `{DEV.relative_to(ROOT)}`.",
+    cited = (
+        _rate("Cited exact match", sum(bool(item["number_ok"]) for item in cited_rows), len(cited_rows))
+        if system == "full"
+        else "- Cited exact match: n/a."
+    )
+    text = (
+        "- Text hit@5: n/a."
+        if system == "llm_only"
+        else _rate("Text hit@5", sum(bool(item["text_ok"]) for item in text_rows), len(text_rows))
+    )
+    fabricated = "n/a" if system == "llm_only" else str(sum(item["fabricated"] for item in outcomes))
+    return [
+        f"{len(outcomes)} questions from `{shown}`.",
         "",
         _rate("Router accuracy", sum(item["route_ok"] for item in route_rows), len(route_rows)),
-        _rate("Number exact match", sum(bool(item["number_ok"]) for item in number_rows), len(number_rows)),
-        _rate("Text hit@5", sum(bool(item["text_ok"]) for item in text_rows), len(text_rows)),
+        _rate("Number in answer text", sum(bool(item["answer_number_ok"]) for item in answer_rows), len(answer_rows)),
+        cited,
+        text,
         _rate("Declines caught", sum(item["declined"] for item in decline_rows), len(decline_rows)),
         _rate("Answerable rows declined", sum(item["declined"] for item in answerable), len(answerable)),
         _rate("False premise corrected", sum(item["corrected"] for item in correct_rows), len(correct_rows)),
@@ -285,17 +449,28 @@ def _write(rows: list[dict], outcomes: list[dict]) -> None:
         "",
         f"G1 dropped claims: {sum(item['g1_dropped'] for item in outcomes)}.",
         f"G2 dropped claims: {sum(item['g2_dropped'] for item in outcomes)}.",
-        f"Fabricated citations: {sum(item['fabricated'] for item in outcomes)}.",
+        f"Fabricated citations: {fabricated}.",
         f"Answers: {answered} answered, {fallback} answered_fallback.",
         f"Latency median {_percentile([item['latency_ms'] for item in outcomes], 50)} ms, "
         f"p95 {_percentile([item['latency_ms'] for item in outcomes], 95)} ms.",
         "",
     ]
-    REPORT.write_text("\n".join(lines), encoding="utf-8")
-    with TABLE.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(outcomes[0].keys()) if outcomes else ["question"])
-        writer.writeheader()
-        writer.writerows(outcomes)
+
+
+def _stability_lines(runs: list[list[dict]]) -> list[str]:
+    """Questions declined in at least one repeat, and how many repeats declined them."""
+    counts: dict[str, int] = {}
+    for outcomes in runs:
+        for item in outcomes:
+            if item["declined"]:
+                counts[item["question"]] = counts.get(item["question"], 0) + 1
+    lines = ["## Stability", "", "| Question | Runs declined |", "| --- | --- |"]
+    for question, count in counts.items():
+        lines.append(f"| {question.replace('|', '/')} | {count}/{len(runs)} |")
+    if not counts:
+        lines.append("| (none) | 0 |")
+    lines.append("")
+    return lines
 
 
 def _rate(label: str, hits: int, total: int) -> str:

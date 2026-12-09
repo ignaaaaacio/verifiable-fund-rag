@@ -139,16 +139,19 @@ def finish(
         tokens = {"prompt": generated.prompt_tokens, "completion": generated.completion_tokens}
         status = "answered"
     except LLMUnavailable:
+        timings["generate"] = 0
+        if decision.route == "text":
+            return _insufficient(decision, "model unavailable", facts, passages, timings, threshold)
         claims = fallback_claims(decision.route, facts, passages)
         declined = "This does not recommend a fund." if decision.asks_recommendation else None
         status = "answered_fallback"
-        timings["generate"] = 0
     claims = _mark_rounded(claims, facts)
     claims = premise_claims(question, facts) + _waiver_claim(question, facts) + claims
     if decision.route == "mixed" and reason != "pass" and not declined:
         declined = _gap_note(reason)
+    gate_started = time.perf_counter()
     gated = apply_gates(claims, facts, passages, llm) if status == "answered" else _accept_fallback(claims)
-    timings["gates"] = 0
+    timings["gates"] = int((time.perf_counter() - gate_started) * 1000)
     if status == "answered" and gated["removed"]:
         blocked = _insufficient(decision, gated["removed"], facts, passages, timings, threshold, model=model)
         blocked["gates"]["g1"] = gated["gates"]["g1"]
@@ -245,8 +248,17 @@ def apply_gates(claims: list[dict], facts: list[dict], passages: list[dict], llm
     after_g1, g1_dropped = citation_lock(claims, fact_ids, passage_ids)
     g2_dropped = 0
     after_g2 = []
+    missing = []
     by_id = {fact["fact_id"]: fact for fact in facts if fact.get("fact_id") is not None}
     for claim in after_g1:
+        # "The evidence does not state X" is not an answer, even when it cites a fact.
+        if _says_evidence_is_missing(claim.get("text") or ""):
+            missing.append(claim)
+            continue
+        # Passage-only claims are checked by G3. A number in that prose is not a filed fact.
+        if claim.get("passage_ids") and not claim.get("fact_ids"):
+            after_g2.append(claim)
+            continue
         probe = {**claim, "cited_fact_ids": [int(item) for item in claim.get("fact_ids") or []]}
         probe["text"] = _text_for_g2(claim, passages)
         passed, _failed = g2_check([probe], list(by_id.values()))
@@ -255,6 +267,18 @@ def apply_gates(claims: list[dict], facts: list[dict], passages: list[dict], llm
         else:
             g2_dropped += 1
     kept, g3 = _g3(after_g2, passages, llm)
+    if missing:
+        g3 = {
+            **g3,
+            "dropped": int(g3.get("dropped") or 0) + len(missing),
+            "drops": [
+                *(g3.get("drops") or []),
+                *[
+                    {"text": claim.get("text") or "", "reason": "the claim says the evidence is missing"}
+                    for claim in missing
+                ],
+            ],
+        }
     removed = removal_reason(claims, kept)
     return {
         "claims": [] if removed else kept,
@@ -270,6 +294,18 @@ def apply_gates(claims: list[dict], facts: list[dict], passages: list[dict], llm
 
 _MAX_G3_PAIRS = 60
 _G3_JUDGE_TIMEOUT = 8.0
+
+
+def _says_evidence_is_missing(text: str) -> bool:
+    """A claim that says the filing does not contain the answer is not support."""
+    return re.search(
+        r"\b(?:does not|doesn't|do not|don't|cannot|can't)\s+"
+        r"(?:state|say|show|include|provide|contain|disclose)\b"
+        r"|\bnot (?:stated|shown|disclosed)\b"
+        r"|\binsufficient evidence\b",
+        text or "",
+        flags=re.IGNORECASE,
+    ) is not None
 
 
 def _g3_mode(settings) -> str:
@@ -746,10 +782,14 @@ def _run(question: str, conn: Connection, llm, started: float) -> dict:
 
 def _resolve_all(question: str, decision: RouteDecision, conn: Connection) -> tuple[list[ShareClassRef], list[str]]:
     mentions = decision.fund_mentions or [question]
+    # "Class A" alone matches every Class A share class. Keep mentions that name a fund.
+    named = [mention for mention in mentions if _names_a_fund(mention)]
+    if not named and question.strip():
+        named = [question]
     refs: list[ShareClassRef] = []
     uncovered = []
     seen: set[str] = set()
-    for mention in mentions:
+    for mention in named:
         found = resolve(mention, conn)
         if not found:
             if _names_a_fund(mention):
@@ -797,6 +837,14 @@ def _without_passage_numbers(claim: dict, passages: list[dict]) -> str:
         if raw in flat or raw.replace(" ", "") in flat.replace(" ", ""):
             text = text.replace(number.raw, " ")
     return text
+
+
+def _objective_only(text: str) -> bool:
+    """An objective question should not be answered from the risk or strategy text."""
+    lowered = (text or "").lower()
+    if not re.search(r"\bobjectives?\b", lowered):
+        return False
+    return not re.search(r"\b(risks?|invest|invests|investing|strategy|strategies)\b", lowered)
 
 
 def _names_a_fund(mention: str) -> bool:
@@ -892,8 +940,11 @@ def _absorb_cost(collected: dict, row: dict, template: str, ref: ShareClassRef |
 def _passages(question: str, decision: RouteDecision, refs: list[ShareClassRef], conn: Connection) -> list[dict]:
     conn.rollback()
     query = decision.text_query or question
+    sections = ["objective"] if _objective_only(question) or _objective_only(query) else None
+    if sections and "objective" not in (query or "").lower():
+        query = question
     series_ids = [ref.series_id for ref in refs if ref.series_id]
-    hits = hybrid_search(query, k=5, series_ids=series_ids or None, conn=conn)
+    hits = hybrid_search(query, k=5, series_ids=series_ids or None, sections=sections, conn=conn)
     rows = []
     for hit in hits:
         tickers = sorted(

@@ -15,7 +15,6 @@ from app.embed import cache_dir
 # before use: config.json id2label, tokenizer.json, and onnx/model_quantized.onnx.
 ONNX_REPO = "Xenova/nli-deberta-v3-xsmall"
 _FILES = ("config.json", "tokenizer.json", "onnx/model_quantized.onnx")
-_WINDOW_TOKENS = 350
 _YES_NO = re.compile(r"^(?:yes|no)\.\s*", re.IGNORECASE)
 _LEAD_IN = re.compile(
     r"^(?:the prospectus|the filing|the fund|it)\s+(?:says|states)(?:\s+that)?\s*",
@@ -114,7 +113,7 @@ def premise_windows(text: str) -> list[str]:
             if window not in seen:
                 seen.add(window)
                 windows.append(window)
-    if token_count(collapsed) <= _WINDOW_TOKENS and collapsed not in seen:
+    if token_count(collapsed) <= get_settings().nli_window_tokens and collapsed not in seen:
         windows.append(collapsed)
     return windows or [collapsed]
 

@@ -54,10 +54,11 @@ from sqlalchemy import text  # noqa: E402
 from app.ask import (  # noqa: E402
     _evidence_prompt,
     _facts,
+    _g3,
     _mark_rounded,
     _passages,
     _resolve_all,
-    _without_passage_numbers,
+    _text_for_g2,
     g4_check,
 )
 from app.config import get_settings  # noqa: E402
@@ -192,6 +193,8 @@ def _gates(claims: list[dict], facts: list[dict], passages: list[dict]) -> None:
     fact_ids = {int(fact["fact_id"]) for fact in facts if fact.get("fact_id") is not None}
     passage_ids = {int(row["passage_id"]) for row in passages if row.get("passage_id") is not None}
     by_id = {fact["fact_id"]: fact for fact in facts if fact.get("fact_id") is not None}
+    rows = []
+    eligible = []
     for index, claim in enumerate(claims):
         cited = [int(item) for item in claim.get("fact_ids") or []]
         passages_cited = [int(item) for item in claim.get("passage_ids") or []]
@@ -201,10 +204,32 @@ def _gates(claims: list[dict], facts: list[dict], passages: list[dict]) -> None:
         elif any(item not in fact_ids for item in cited) or any(item not in passage_ids for item in passages_cited):
             missing = [item for item in cited if item not in fact_ids]
             g1 = f"dropped: unknown ids {missing}"
-        probe = {**claim, "cited_fact_ids": cited, "text": _without_passage_numbers(claim, passages)}
-        ok, failed = g2_check([probe], list(by_id.values()))
-        g2 = "kept" if ok else failed[0]["reasons"]
-        print(f"claim {index} kind={claim.get('kind')} g1={g1} g2={g2}")
+        if g1 != "kept":
+            g2 = "skipped"
+        elif passages_cited and not cited:
+            g2 = "skipped"
+            eligible.append(claim)
+        else:
+            probe = {**claim, "cited_fact_ids": cited, "text": _text_for_g2(claim, passages)}
+            ok, failed = g2_check([probe], list(by_id.values()))
+            g2 = "kept" if ok else failed[0]["reasons"]
+            if ok:
+                eligible.append(claim)
+        rows.append((index, claim, cited, g1, g2))
+    kept, g3 = _g3(eligible, passages, OpenAIClient())
+    kept_ids = {id(claim) for claim in kept}
+    eligible_ids = {id(claim) for claim in eligible}
+    reasons = {item.get("text"): item for item in g3.get("drops") or []}
+    for index, claim, cited, g1, g2 in rows:
+        if id(claim) in kept_ids:
+            verdict, reason = "kept", ""
+        elif id(claim) in eligible_ids:
+            drop = reasons.get(claim.get("text") or "") or {}
+            verdict = "dropped"
+            reason = drop.get("reason") or drop.get("entailment") or ""
+        else:
+            verdict, reason = "skipped", ""
+        print(f"claim {index} kind={claim.get('kind')} g1={g1} g2={g2} g3={verdict} reason={reason}")
         print(f"  text: {claim.get('text')}")
         print(f"  fact_ids: {cited}")
 

@@ -7,7 +7,7 @@ import pytest
 from app.ask import apply_gates, finish
 from app.llm import LLMResult, LLMUnavailable
 from app.nli import entailment, model_cached
-from app.router import RouteDecision
+from app.router import MetricRequest, RouteDecision
 
 
 class _Scripted:
@@ -179,17 +179,26 @@ def test_fallback_claims_skip_g3(monkeypatch):
         raise AssertionError(pairs)
 
     monkeypatch.setattr("app.ask.entailment_batch", boom)
-    result = finish(
+    text = finish(
         "What does the fund invest in?",
         RouteDecision(route="text", text_query="invest"),
         [],
         [_passage(content="Unrelated market commentary.")],
         _Scripted(),
     )
-    assert result["status"] == "answered_fallback"
-    assert result["claims"]
-    assert result["gates"]["g3"]["dropped"] == 0
-    assert result["gates"]["g3"]["pass"] is True
+    assert text["status"] == "insufficient_evidence"
+    assert text["gates"]["g3"]["dropped"] == 0
+    number = finish(
+        "What is the expense ratio?",
+        RouteDecision(route="number", metrics=[MetricRequest("expense_ratio")]),
+        [_fact()],
+        [],
+        _Scripted(),
+    )
+    assert number["status"] == "answered_fallback"
+    assert number["claims"]
+    assert number["gates"]["g3"]["dropped"] == 0
+    assert number["gates"]["g3"]["pass"] is True
 
 
 def test_g3_disabled_is_a_no_op(monkeypatch):

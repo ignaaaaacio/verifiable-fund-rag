@@ -20,6 +20,10 @@ class Settings(BaseSettings):
     # Supabase Postgres connection string, e.g.
     # postgresql+psycopg://postgres:<password>@db.<project>.supabase.co:5432/postgres
     database_url: str = "sqlite:///./local.db"
+    # SQLAlchemy pool. Session mode on the Supabase pooler holds one server connection
+    # per client, and the default pool size is 15 on Nano through Medium.
+    db_pool_size: int = 10
+    db_max_overflow: int = 10
 
     # OpenAI
     openai_api_key: str = ""
@@ -28,6 +32,7 @@ class Settings(BaseSettings):
     # Embeddings / NLI (run locally on the CPU)
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     nli_model: str = "cross-encoder/nli-deberta-v3-xsmall"
+    nli_window_tokens: int = 350
     # G3. "llm" asks the model; "nli" uses the local entailment model; "off" skips the gate.
     # G3_ENABLED=false forces off, whichever mode is set.
     g3_mode: Literal["llm", "nli", "off"] = "llm"

@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 _reasoning_rejected = False
 _reasoning_logged = False
 LOWEST_REASONING_EFFORT = "none"
-_MAX_COMPLETION_TOKENS = {"route": 200, "answer": 800}
+_MAX_COMPLETION_TOKENS = {"route": 200, "answer": 800, "g3_judge": 300}
 
 
 class LLMUnavailable(Exception):

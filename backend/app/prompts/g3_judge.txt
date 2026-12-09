@@ -2,4 +2,4 @@ You decide whether each claim is supported by the passages shown with it.
 
 A claim is supported only if every statement in it, including numbers and limits, is stated in or directly implied by the passages. Paraphrase is fine. The fund being called "the Fund" in the passage is fine. A claim that says the evidence is missing is not supported.
 
-Return one verdict for every claim. claim_index is the number shown with that claim. reason is one short sentence.
+Return one verdict for every claim. claim_index is the number shown with that claim. reason is at most 15 words.

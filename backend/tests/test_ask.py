@@ -8,11 +8,22 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app.ask import citation_lock, class_over_series, finish, format_value, g4_check, premise_claims, removal_reason
+from app.ask import (
+    _passages,
+    _resolve_all,
+    apply_gates,
+    citation_lock,
+    class_over_series,
+    finish,
+    format_value,
+    g4_check,
+    premise_claims,
+    removal_reason,
+)
 from app.llm import LLMResult, LLMUnavailable, OpenAIClient
 from app.main import app
 from app.prompts import PROMPT_VERSION
-from app.resolve import name_tokens
+from app.resolve import ShareClassRef, name_tokens
 from app.router import MetricRequest, RouteDecision, few_shot_examples, route_by_rules, route_question
 
 client = TestClient(app)
@@ -44,6 +55,34 @@ class Scripted:
             )
         return LLMResult(
             data=self.data,
+            prompt_tokens=3,
+            completion_tokens=4,
+            latency_ms=5,
+            model="fake",
+            reasoning_effort="none",
+        )
+
+
+class _Rejects(Scripted):
+    """The generator returns the given claim. The judge rejects it."""
+
+    def __init__(self, marker):
+        super().__init__(data={})
+        self.marker = marker
+
+    def complete(self, **kwargs):
+        if kwargs.get("name") == "g3_judge":
+            return LLMResult(
+                data={"verdicts": [{"claim_index": 0, "supported": False, "reason": "not in the passage"}]},
+                prompt_tokens=1,
+                completion_tokens=1,
+                latency_ms=1,
+                model="fake",
+                reasoning_effort="none",
+            )
+        self.calls += 1
+        return LLMResult(
+            data=_answer(_claim(f"The fund invests {self.marker} of its assets in Europe.", passage_ids=[7], kind="text")),
             prompt_tokens=3,
             completion_tokens=4,
             latency_ms=5,
@@ -327,9 +366,7 @@ def test_llm_down_returns_a_cited_table_or_excerpts():
         [{"passage_id": 7, "score": 0.02, "section": "risk", "content": "The fund holds 50 stocks.", "accession_number": "A", "fund_name": "Growth"}],
         down,
     )
-    assert text["status"] == "answered_fallback"
-    assert "50 stocks" in text["answer"]
-    assert text["claims"][0]["citations"][0]["passage_id"] == 7
+    assert text["status"] == "insufficient_evidence"
 
 
 def test_correction_and_confirmation_pass_when_the_filed_number_is_copied():
@@ -350,6 +387,114 @@ def test_correction_and_confirmation_pass_when_the_filed_number_is_copied():
     assert "0.58%" in result["answer"]
     assert result["model"] == "fake"
     assert result["prompt_version"] == PROMPT_VERSION
+
+
+class _G3Off:
+    g3_enabled = False
+    g3_mode = "off"
+    g3_min_entailment = 0.5
+    g4_min_score = 0.015
+
+
+def _passage_only(text, content):
+    return (
+        _claim(text, passage_ids=[7], kind="text"),
+        {
+            "passage_id": 7,
+            "score": 0.9,
+            "section": "risk",
+            "content": content,
+            "accession_number": "A",
+            "fund_name": "Example Fund",
+        },
+    )
+
+
+def test_g2_skips_a_passage_only_below_investment_grade_claim(monkeypatch):
+    monkeypatch.setattr("app.ask.get_settings", lambda: _G3Off())
+    claim, passage = _passage_only(
+        "The fund may invest up to 20% of its assets in below-investment-grade securities.",
+        "Below investment-grade securities risk.",
+    )
+    result = apply_gates([claim], [], [passage])
+    assert result["claims"] == [claim]
+    assert result["gates"]["g2"]["dropped"] == 0
+
+
+def test_g2_skips_a_passage_only_diversification_claim(monkeypatch):
+    monkeypatch.setattr("app.ask.get_settings", lambda: _G3Off())
+    claim, passage = _passage_only(
+        "The fund is diversified and invests at least 80% of its net assets in equities.",
+        "The fund invests primarily in equities.",
+    )
+    result = apply_gates([claim], [], [passage])
+    assert result["claims"] == [claim]
+    assert result["gates"]["g2"]["dropped"] == 0
+
+
+def test_a_correction_checks_the_filed_figure_and_not_the_users(monkeypatch):
+    monkeypatch.setattr("app.ask.get_settings", lambda: _G3Off())
+    claim = _claim("The expense ratio is 0.58%, not 1.30%.", fact_ids=[1], kind="correction")
+    result = apply_gates([claim], [_ratio()], [])
+    assert result["claims"] == [claim]
+    assert result["gates"]["g2"]["dropped"] == 0
+
+
+def test_a_claim_that_says_the_evidence_is_missing_is_dropped(monkeypatch):
+    monkeypatch.setattr("app.ask.get_settings", lambda: _G3Off())
+    claim = _claim(
+        "The provided evidence does not state what percentage of the fund is invested in Apple.",
+        fact_ids=[1],
+    )
+    result = apply_gates([claim], [_ratio()], [])
+    assert result["claims"] == []
+    assert result["removed"] == "the first claim failed"
+    assert result["gates"]["g3"]["drops"][0]["reason"] == "the claim says the evidence is missing"
+
+
+def test_a_class_label_does_not_pull_in_every_fund(monkeypatch):
+    pimco = ShareClassRef("C1", "PTTAX", "PIMCO Total Return Fund", "A", True, "S1")
+    other = ShareClassRef("C2", "ABALX", "American Balanced Fund", "Class A", True, "S2")
+
+    def fake_resolve(mention, conn):
+        if mention == "Class A":
+            return [pimco, other]
+        return [pimco]
+
+    monkeypatch.setattr("app.ask.resolve", fake_resolve)
+    decision = RouteDecision(
+        route="mixed",
+        fund_mentions=["PIMCO Total Return Fund", "Class A"],
+        metrics=[MetricRequest("expense_ratio")],
+    )
+    refs, uncovered = _resolve_all(
+        "What does PIMCO Total Return Fund invest in, and what is its expense ratio for Class A?",
+        decision,
+        None,
+    )
+    assert [ref.class_id for ref in refs] == ["C1"]
+    assert uncovered == []
+
+
+def test_an_objective_question_searches_the_objective_section(monkeypatch):
+    seen = {}
+
+    def fake_search(q, k=5, series_ids=None, sections=None, conn=None, **kwargs):
+        seen["q"] = q
+        seen["sections"] = sections
+        return []
+
+    monkeypatch.setattr("app.ask.hybrid_search", fake_search)
+    decision = RouteDecision(route="text", text_query="risk", fund_mentions=["Dodge & Cox Income Fund"])
+    ref = ShareClassRef("C1", "DODIX", "Dodge & Cox Income Fund", "Class I", True, "S1")
+    _passages(
+        "What is the investment objective of the Dodge & Cox Income Fund?",
+        decision,
+        [ref],
+        type("Conn", (), {"rollback": staticmethod(lambda: None)})(),
+    )
+    assert seen["sections"] == ["objective"]
+    assert "objective" in seen["q"].lower()
 
 
 def test_a_number_copied_from_a_passage_passes_g2():
@@ -375,7 +520,7 @@ def test_a_number_copied_from_a_passage_passes_g2():
         _decision("text"),
         [],
         [passage],
-        Scripted(data=_answer(_claim("The fund invests 99% of its assets in Europe.", passage_ids=[7], kind="text"))),
+        _Rejects("99%"),
     )
     assert invented["status"] == "insufficient_evidence"
 

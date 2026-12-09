@@ -11,7 +11,12 @@ _engine: Engine | None = None
 def get_engine() -> Engine:
     global _engine
     if _engine is None:
-        _engine = create_engine(get_settings().database_url, pool_pre_ping=True)
+        settings = get_settings()
+        kwargs: dict = {"pool_pre_ping": True}
+        if not settings.database_url.startswith("sqlite"):
+            kwargs["pool_size"] = settings.db_pool_size
+            kwargs["max_overflow"] = settings.db_max_overflow
+        _engine = create_engine(settings.database_url, **kwargs)
     return _engine
 
 
