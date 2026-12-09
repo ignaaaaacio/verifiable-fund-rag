@@ -94,16 +94,25 @@ class OpenAIClient:
         self.api_key = settings.openai_api_key if api_key is None else api_key
         self.model = model or settings.llm_model
 
-    def complete(self, *, name: str, schema: dict, system: str, user: str) -> LLMResult:
+    def complete(
+        self,
+        *,
+        name: str,
+        schema: dict,
+        system: str,
+        user: str,
+        timeout: float = 20.0,
+        attempts: int = 2,
+    ) -> LLMResult:
         if not self.api_key:
             raise LLMUnavailable("no API key")
         try:
             from openai import OpenAI
         except ImportError as exc:
             raise LLMUnavailable("openai package is not installed") from exc
-        client = OpenAI(api_key=self.api_key, timeout=20.0, max_retries=0)
+        client = OpenAI(api_key=self.api_key, timeout=timeout, max_retries=0)
         last_error: Exception | None = None
-        for _attempt in range(2):
+        for _attempt in range(max(1, attempts)):
             started = time.perf_counter()
             request = _request(self.model, name, schema, system, user)
             try:

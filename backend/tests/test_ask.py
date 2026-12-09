@@ -1,6 +1,7 @@
 """Router rules, evidence gates, and POST /v1/ask. The model is always a fake."""
 
 import importlib.util
+import re
 from decimal import Decimal
 from pathlib import Path
 
@@ -27,6 +28,20 @@ class Scripted:
         self.calls += 1
         if self.fail:
             raise LLMUnavailable("down")
+        if kwargs.get("name") == "g3_judge":
+            indexes = [int(item) for item in re.findall(r"^Claim (\d+):", kwargs.get("user") or "", flags=re.M)]
+            verdicts = [
+                {"claim_index": index, "supported": True, "reason": "supported"}
+                for index in indexes
+            ]
+            return LLMResult(
+                data={"verdicts": verdicts},
+                prompt_tokens=3,
+                completion_tokens=4,
+                latency_ms=5,
+                model="fake",
+                reasoning_effort="none",
+            )
         return LLMResult(
             data=self.data,
             prompt_tokens=3,

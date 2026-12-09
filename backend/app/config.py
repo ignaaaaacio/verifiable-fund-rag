@@ -1,6 +1,7 @@
 """Application settings, read from environment variables (Twelve-Factor style)."""
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -26,7 +27,12 @@ class Settings(BaseSettings):
 
     # Embeddings / NLI (run locally on the CPU)
     embedding_model: str = "BAAI/bge-small-en-v1.5"
-    nli_model: str = "cross-encoder/nli-deberta-v3-base"
+    nli_model: str = "cross-encoder/nli-deberta-v3-xsmall"
+    # G3. "llm" asks the model; "nli" uses the local entailment model; "off" skips the gate.
+    # G3_ENABLED=false forces off, whichever mode is set.
+    g3_mode: Literal["llm", "nli", "off"] = "llm"
+    g3_enabled: bool = True
+    g3_min_entailment: float = 0.5
 
     # Limits
     rate_limit_per_minute: int = 60

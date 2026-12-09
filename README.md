@@ -5,7 +5,7 @@ UPRM CIIC/INSO 4151 Capstone, Fall 2026.
 
 FundRAG answers questions about mutual fund fees, returns and risks using SEC prospectus data.
 Every answer cites the filing it came from, and four checks (gates) block answers that are
-not supported by the evidence.
+not supported by the evidence. G3 drops a text claim when its cited passages do not support it.
 
 ## Status
 

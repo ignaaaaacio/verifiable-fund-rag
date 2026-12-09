@@ -46,8 +46,11 @@ def get_model():
 
 
 def warm_up() -> None:
-    """Load bge-small once so its files are downloaded before the first request."""
+    """Load bge-small and the NLI model so both are downloaded before the first request."""
     get_model()
+    from app.nli import warm_up as warm_up_nli
+
+    warm_up_nli()
 
 
 def normalize(values: Sequence[float]) -> list[float]:

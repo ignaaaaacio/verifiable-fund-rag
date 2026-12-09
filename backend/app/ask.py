@@ -1,4 +1,4 @@
-"""Answer one question: route, evidence, G4, generation, G1, G2, and a no-op G3."""
+"""Answer one question: route, evidence, G4, generation, then gates G1, G2, and G3."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.config import get_settings
 from app.costs import dcml_is_finer_than_four
 from app.gates import extract_numbers, g2_check
+from app.nli import clean_hypothesis, entailment_batch, prefix_premise, premise_windows, sentences
 from app.llm import LLMUnavailable, OpenAIClient, reasoning_label
 from app.prompts import PROMPT_VERSION, load_prompt
 from app.resolve import STOP, ShareClassRef, resolve
@@ -56,6 +57,28 @@ ANSWER_SCHEMA = {
         "declined_part": {"anyOf": [{"type": "string"}, {"type": "null"}]},
     },
     "required": ["claims", "premise_check", "declined_part"],
+}
+
+
+G3_JUDGE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "verdicts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "claim_index": {"type": "integer"},
+                    "supported": {"type": "boolean"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["claim_index", "supported", "reason"],
+            },
+        }
+    },
+    "required": ["verdicts"],
 }
 
 
@@ -124,12 +147,13 @@ def finish(
     claims = premise_claims(question, facts) + _waiver_claim(question, facts) + claims
     if decision.route == "mixed" and reason != "pass" and not declined:
         declined = _gap_note(reason)
-    gated = apply_gates(claims, facts, passages) if status == "answered" else _accept_fallback(claims)
+    gated = apply_gates(claims, facts, passages, llm) if status == "answered" else _accept_fallback(claims)
     timings["gates"] = 0
     if status == "answered" and gated["removed"]:
         blocked = _insufficient(decision, gated["removed"], facts, passages, timings, threshold, model=model)
         blocked["gates"]["g1"] = gated["gates"]["g1"]
         blocked["gates"]["g2"] = gated["gates"]["g2"]
+        blocked["gates"]["g3"] = gated["gates"]["g3"]
         blocked["gates"]["g4"] = {"pass": True, "reason": "pass"}
         return blocked
     answer_claims = gated["claims"]
@@ -214,33 +238,221 @@ def citation_lock(claims: list[dict], fact_ids: set[int], passage_ids: set[int])
     return kept, dropped
 
 
-def apply_gates(claims: list[dict], facts: list[dict], passages: list[dict]) -> dict:
-    """G1, then G2, then a no-op G3. The removal rule can void the whole answer."""
+def apply_gates(claims: list[dict], facts: list[dict], passages: list[dict], llm=None) -> dict:
+    """G1, then G2, then G3. The removal rule can void the whole answer."""
     fact_ids = {int(fact["fact_id"]) for fact in facts if fact.get("fact_id") is not None}
     passage_ids = {int(row["passage_id"]) for row in passages if row.get("passage_id") is not None}
     after_g1, g1_dropped = citation_lock(claims, fact_ids, passage_ids)
     g2_dropped = 0
-    kept = []
+    after_g2 = []
     by_id = {fact["fact_id"]: fact for fact in facts if fact.get("fact_id") is not None}
     for claim in after_g1:
         probe = {**claim, "cited_fact_ids": [int(item) for item in claim.get("fact_ids") or []]}
         probe["text"] = _text_for_g2(claim, passages)
         passed, _failed = g2_check([probe], list(by_id.values()))
         if passed:
-            kept.append(claim)
+            after_g2.append(claim)
         else:
             g2_dropped += 1
+    kept, g3 = _g3(after_g2, passages, llm)
     removed = removal_reason(claims, kept)
     return {
         "claims": [] if removed else kept,
         "removed": removed,
         "gates": {
             "g1": {"kept": len(after_g1), "dropped": g1_dropped},
-            "g2": {"kept": len(kept), "dropped": g2_dropped},
-            "g3": {"kept": len(kept), "dropped": 0},
+            "g2": {"kept": len(after_g2), "dropped": g2_dropped},
+            "g3": g3,
             "g4": {"pass": True, "reason": "pass"},
         },
     }
+
+
+_MAX_G3_PAIRS = 60
+_G3_JUDGE_TIMEOUT = 8.0
+
+
+def _g3_mode(settings) -> str:
+    """G3_ENABLED=false is off. Otherwise the mode is llm, nli, or off."""
+    if not getattr(settings, "g3_enabled", True):
+        return "off"
+    mode = getattr(settings, "g3_mode", "llm")
+    if mode not in {"llm", "nli", "off"}:
+        return "off"
+    return mode
+
+
+def _g3(claims: list[dict], passages: list[dict], llm=None) -> tuple[list[dict], dict]:
+    """Drop a passage claim the selected G3 mode does not support. Fact claims are skipped."""
+    mode = _g3_mode(get_settings())
+    if mode == "off":
+        return claims, _g3_idle(len(claims))
+    if mode == "nli":
+        return _g3_nli(claims, passages)
+    return _g3_llm(claims, passages, llm)
+
+
+def _g3_nli(claims: list[dict], passages: list[dict]) -> tuple[list[dict], dict]:
+    """Drop a passage claim the cited windows do not entail."""
+    by_id = {int(row["passage_id"]): row for row in passages if row.get("passage_id") is not None}
+    whole_jobs: list[tuple] = []
+    sentence_jobs: list[tuple] = []
+    sentence_count: dict[int, int] = {}
+    cited_indexes: set[int] = set()
+    for index, claim in enumerate(claims):
+        cited = [int(item) for item in claim.get("passage_ids") or []]
+        if not cited:
+            continue
+        cited_indexes.add(index)
+        hypothesis = clean_hypothesis(claim.get("text") or "")
+        windows = _premise_windows(cited, by_id)
+        for window in windows:
+            whole_jobs.append((index, "whole", window, hypothesis))
+        parts = sentences(hypothesis)
+        if len(parts) > 1:
+            sentence_count[index] = len(parts)
+            for part_index, part in enumerate(parts):
+                for window in windows:
+                    sentence_jobs.append((index, part_index, window, part))
+    jobs = (whole_jobs + sentence_jobs)[:_MAX_G3_PAIRS]
+    started = time.perf_counter()
+    scores = entailment_batch([(window, hypothesis) for _index, _kind, window, hypothesis in jobs]) if jobs else []
+    elapsed = int((time.perf_counter() - started) * 1000)
+    whole_best: dict[int, float] = {}
+    part_best: dict[tuple[int, int], float] = {}
+    for (index, kind, _window, _hypothesis), score in zip(jobs, scores):
+        if kind == "whole":
+            whole_best[index] = max(score, whole_best.get(index, 0.0))
+        else:
+            part_best[(index, kind)] = max(score, part_best.get((index, kind), 0.0))
+    threshold = float(get_settings().g3_min_entailment)
+    kept = []
+    drops = []
+    for index, claim in enumerate(claims):
+        if index not in cited_indexes:
+            kept.append(claim)
+            continue
+        whole = whole_best.get(index, 0.0)
+        if whole >= threshold or _sentences_entailed(index, sentence_count.get(index, 0), part_best, threshold):
+            kept.append(claim)
+            continue
+        drops.append({"text": claim.get("text") or "", "entailment": whole})
+    return kept, {
+        "kept": len(kept),
+        "dropped": len(drops),
+        "pass": not drops,
+        "drops": drops,
+        "ms": elapsed,
+    }
+
+
+def _g3_llm(claims: list[dict], passages: list[dict], llm) -> tuple[list[dict], dict]:
+    """One judge call. A passage claim without a supported verdict is dropped."""
+    cited = [(index, claim) for index, claim in enumerate(claims) if claim.get("passage_ids")]
+    if not cited:
+        return claims, _g3_idle(len(claims))
+    started = time.perf_counter()
+    verdicts = None
+    try:
+        if llm is None:
+            raise LLMUnavailable("no client")
+        result = llm.complete(
+            name="g3_judge",
+            schema=G3_JUDGE_SCHEMA,
+            system=load_prompt("g3_judge.txt"),
+            user=_judge_user(cited, passages),
+            timeout=_G3_JUDGE_TIMEOUT,
+            attempts=1,
+        )
+        raw = result.data.get("verdicts") if isinstance(result.data, dict) else None
+        if not isinstance(raw, list):
+            raise LLMUnavailable("bad verdicts")
+        verdicts = raw
+    except Exception:
+        verdicts = None
+    elapsed = int((time.perf_counter() - started) * 1000)
+    reasons = _judge_reasons(cited, verdicts)
+    kept = []
+    drops = []
+    for index, claim in enumerate(claims):
+        if index not in reasons:
+            kept.append(claim)
+            continue
+        drops.append({"text": claim.get("text") or "", "reason": reasons[index]})
+    return kept, {
+        "kept": len(kept),
+        "dropped": len(drops),
+        "pass": not drops,
+        "drops": drops,
+        "ms": elapsed,
+    }
+
+
+def _judge_user(cited: list[tuple[int, dict]], passages: list[dict]) -> str:
+    """The claim and its cited passages. No question, facts, or answer prompt."""
+    by_id = {int(row["passage_id"]): row for row in passages if row.get("passage_id") is not None}
+    blocks = []
+    for index, claim in cited:
+        lines = [f"Claim {index}:", claim.get("text") or ""]
+        for passage_id in claim.get("passage_ids") or []:
+            row = by_id.get(int(passage_id)) or {}
+            name = " ".join(str(row.get("fund_name") or "").split())
+            lines.append(f"This passage is from the prospectus of {name}.")
+            lines.append(row.get("content") or "")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def _judge_reasons(cited: list[tuple[int, dict]], verdicts: list | None) -> dict[int, str]:
+    """Reasons for the passage claims the judge did not support. Empty when a call failed."""
+    if verdicts is None:
+        return {index: "judge unavailable" for index, _claim in cited}
+    grouped: dict[int, list[dict]] = {}
+    for item in verdicts:
+        if not isinstance(item, dict):
+            continue
+        try:
+            index = int(item.get("claim_index"))
+        except (TypeError, ValueError):
+            continue
+        grouped.setdefault(index, []).append(item)
+    reasons = {}
+    for index, _claim in cited:
+        items = grouped.get(index) or []
+        if items and all(item.get("supported") is True for item in items):
+            continue
+        reason = ""
+        for item in items:
+            if item.get("supported") is not True and item.get("reason"):
+                reason = str(item["reason"])
+                break
+        reasons[index] = reason or "unsupported"
+    return reasons
+
+
+def _premise_windows(cited: list[int], by_id: dict[int, dict]) -> list[str]:
+    windows = []
+    for passage_id in cited:
+        row = by_id.get(passage_id) or {}
+        for window in premise_windows(row.get("content") or ""):
+            windows.append(prefix_premise(window, row.get("fund_name")))
+    return windows
+
+
+def _sentences_entailed(index: int, count: int, part_best: dict[tuple[int, int], float], threshold: float) -> bool:
+    """True when every sentence of a multi-sentence claim is entailed on its own."""
+    if count < 2:
+        return False
+    scores = []
+    for part_index in range(count):
+        if (index, part_index) not in part_best:
+            return False
+        scores.append(part_best[(index, part_index)])
+    return all(score >= threshold for score in scores)
+
+
+def _g3_idle(kept: int) -> dict:
+    return {"kept": kept, "dropped": 0, "pass": True, "drops": []}
 
 
 def removal_reason(original: list[dict], kept: list[dict]) -> str | None:
@@ -773,7 +985,7 @@ def _accept_fallback(claims: list[dict]) -> dict:
         "gates": {
             "g1": {"kept": len(claims), "dropped": 0},
             "g2": {"kept": len(claims), "dropped": 0},
-            "g3": {"kept": len(claims), "dropped": 0},
+            "g3": _g3_idle(len(claims)),
             "g4": {"pass": True, "reason": "pass"},
         },
     }
@@ -783,7 +995,7 @@ def _insufficient(decision, reason, facts, passages, timings, threshold, model: 
     gates = {
         "g1": {"kept": 0, "dropped": 0},
         "g2": {"kept": 0, "dropped": 0},
-        "g3": {"kept": 0, "dropped": 0},
+        "g3": _g3_idle(0),
         "g4": {"pass": False, "reason": reason},
     }
     if reason not in {"fund not covered"} and reason.startswith("the first") or reason.startswith("fewer") or reason == "no claims":
