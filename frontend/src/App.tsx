@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 
 import { AskError, askQuestion } from "./api"
 import { filingIndexUrl } from "./filing"
@@ -84,7 +84,10 @@ function FilingLink({ citation }: { citation: Citation }) {
     <p className="meta">
       {filed ? <span>{filed}</span> : null}
       {url ? (
-        <a href={url}>{citation.accession}</a>
+        <a href={url}>
+          SEC filing {citation.accession}
+          {citation.fund ? ` for ${citation.fund}` : ""}
+        </a>
       ) : (
         <span>{citation.accession}</span>
       )}
@@ -125,6 +128,67 @@ function seconds(total: number | undefined): string {
   return (total / 1000).toFixed(1)
 }
 
+function Details({ result }: { result: AskResponse }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <div className="details">
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls="answer-details"
+        onClick={() => setOpen((value) => !value)}
+      >
+        Details
+      </button>
+      <div id="answer-details" hidden={!open}>
+        <dl>
+          <div>
+            <dt>Route</dt>
+            <dd>{result.route}</dd>
+          </div>
+          <div>
+            <dt>G1</dt>
+            <dd>
+              kept {result.gates.g1.kept}, dropped {result.gates.g1.dropped}
+            </dd>
+          </div>
+          <div>
+            <dt>G2</dt>
+            <dd>
+              kept {result.gates.g2.kept}, dropped {result.gates.g2.dropped}
+            </dd>
+          </div>
+          <div>
+            <dt>G3</dt>
+            <dd>
+              <G3Detail gate={result.gates.g3} />
+            </dd>
+          </div>
+          <div>
+            <dt>G4</dt>
+            <dd>
+              {result.gates.g4.pass ? "pass" : "fail"}
+              {result.gates.g4.reason ? ` — ${result.gates.g4.reason}` : ""}
+            </dd>
+          </div>
+          <div>
+            <dt>Time</dt>
+            <dd>{seconds(result.timings_ms.total)} seconds</dd>
+          </div>
+          <div>
+            <dt>Model</dt>
+            <dd>{result.model}</dd>
+          </div>
+          <div>
+            <dt>Prompt version</dt>
+            <dd>{result.prompt_version}</dd>
+          </div>
+        </dl>
+      </div>
+    </div>
+  )
+}
+
 export default function App() {
   const [question, setQuestion] = useState("")
   const [loading, setLoading] = useState(false)
@@ -132,6 +196,11 @@ export default function App() {
   const [errorDetail, setErrorDetail] = useState<string | null>(null)
   const [result, setResult] = useState<AskResponse | null>(null)
   const [recent, setRecent] = useState<string[]>([])
+  const answerHeading = useRef<HTMLHeadingElement>(null)
+
+  useEffect(() => {
+    answerHeading.current?.focus()
+  }, [result])
 
   async function submit(text: string) {
     const asked = text.trim()
@@ -166,154 +235,114 @@ export default function App() {
         <p>Answers about mutual fund fees, returns and risks, cited to SEC filings.</p>
       </header>
 
-      <form
-        onSubmit={(event) => {
-          event.preventDefault()
-          void submit(question)
-        }}
-      >
-        <label htmlFor="question">Question</label>
-        <textarea
-          id="question"
-          name="question"
-          maxLength={500}
-          rows={3}
-          value={question}
-          disabled={loading}
-          onChange={(event) => setQuestion(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey) {
-              event.preventDefault()
-              event.currentTarget.form?.requestSubmit()
-            }
+      <main>
+        <form
+          onSubmit={(event) => {
+            event.preventDefault()
+            void submit(question)
           }}
-        />
-        <button type="submit" disabled={loading || question.trim().length === 0}>
-          {loading ? "Checking filings..." : "Ask"}
-        </button>
-      </form>
+        >
+          <label htmlFor="question">Question</label>
+          <textarea
+            id="question"
+            name="question"
+            maxLength={500}
+            rows={3}
+            value={question}
+            disabled={loading}
+            onChange={(event) => setQuestion(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault()
+                event.currentTarget.form?.requestSubmit()
+              }
+            }}
+          />
+          <button type="submit" disabled={loading || question.trim().length === 0}>
+            {loading ? "Checking filings..." : "Ask"}
+          </button>
+        </form>
 
-      {recent.length > 0 ? (
-        <section className="recent" aria-label="Recent">
-          <h2>Recent</h2>
+        {recent.length > 0 ? (
+          <section className="recent" aria-label="Recent">
+            <h2>Recent</h2>
+            <ul>
+              {recent.map((item) => (
+                <li key={item}>
+                  <button type="button" disabled={loading} onClick={() => void submit(item)}>
+                    {item}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
+
+        <section className="examples" aria-label="Example questions">
+          <h2>Example questions</h2>
           <ul>
-            {recent.map((item) => (
-              <li key={item}>
-                <button type="button" disabled={loading} onClick={() => void submit(item)}>
-                  {item}
+            {EXAMPLES.map((example) => (
+              <li key={example}>
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => {
+                    setQuestion(example)
+                    void submit(example)
+                  }}
+                >
+                  {example}
                 </button>
               </li>
             ))}
           </ul>
         </section>
-      ) : null}
 
-      <section className="examples" aria-label="Example questions">
-        <h2>Example questions</h2>
-        <ul>
-          {EXAMPLES.map((example) => (
-            <li key={example}>
-              <button
-                type="button"
-                disabled={loading}
-                onClick={() => {
-                  setQuestion(example)
-                  void submit(example)
-                }}
-              >
-                {example}
-              </button>
-            </li>
-          ))}
-        </ul>
-      </section>
+        {error != null ? (
+          <p className="error" role="alert">
+            {error === "network"
+              ? "Could not reach the API."
+              : error === 503
+                ? errorDetail || "The fund database is temporarily unavailable. Please try again."
+                : `The request failed (HTTP ${error}).`}
+          </p>
+        ) : null}
 
-      {error != null ? (
-        <p className="error" role="alert">
-          {error === "network"
-            ? "Could not reach the API."
-            : error === 503
-              ? errorDetail || "The fund database is temporarily unavailable. Please try again."
-              : `The request failed (HTTP ${error}).`}
-        </p>
-      ) : null}
-
-      {result && view ? (
-        <article className="answer" aria-live="polite">
-          <p className={`badge ${result.status}`}>{STATUS_LABEL[result.status]}</p>
-          {view.claims.length === 0 ? <p>{result.answer}</p> : null}
-          {view.claims.map(({ claim, marks }) => {
-            const label = kindLabel(claim.kind)
-            return (
-              <div key={`${claim.kind}-${claim.text}`} className={claim.kind === "correction" ? "correction" : undefined}>
-                {label ? <p className="kind">{label}</p> : null}
-                <p>
-                  {claim.text}{" "}
-                  {marks.map((mark) => (
-                    <sup key={mark.number}>[{mark.number}]</sup>
+        {result && view ? (
+          <article className="answer" aria-live="polite">
+            <h2 ref={answerHeading} tabIndex={-1}>
+              Answer
+            </h2>
+            <p className={`badge ${result.status}`}>{STATUS_LABEL[result.status]}</p>
+            {view.claims.length === 0 ? <p>{result.answer}</p> : null}
+            {view.claims.map(({ claim, marks }) => {
+              const label = kindLabel(claim.kind)
+              return (
+                <div key={`${claim.kind}-${claim.text}`} className={claim.kind === "correction" ? "correction" : undefined}>
+                  {label ? <p className="kind">{label}</p> : null}
+                  <p>
+                    {claim.text}{" "}
+                    {marks.map((mark) => (
+                      <sup key={mark.number}>[{mark.number}]</sup>
+                    ))}
+                  </p>
+                </div>
+              )
+            })}
+            {view.sources.length > 0 ? (
+              <section>
+                <h2>Sources</h2>
+                <ol className="sources">
+                  {view.sources.map((mark) => (
+                    <Source key={mark.number} mark={mark} />
                   ))}
-                </p>
-              </div>
-            )
-          })}
-          {view.sources.length > 0 ? (
-            <section>
-              <h2>Sources</h2>
-              <ol className="sources">
-                {view.sources.map((mark) => (
-                  <Source key={mark.number} mark={mark} />
-                ))}
-              </ol>
-            </section>
-          ) : null}
-          <details>
-            <summary>Details</summary>
-            <dl>
-              <div>
-                <dt>Route</dt>
-                <dd>{result.route}</dd>
-              </div>
-              <div>
-                <dt>G1</dt>
-                <dd>
-                  kept {result.gates.g1.kept}, dropped {result.gates.g1.dropped}
-                </dd>
-              </div>
-              <div>
-                <dt>G2</dt>
-                <dd>
-                  kept {result.gates.g2.kept}, dropped {result.gates.g2.dropped}
-                </dd>
-              </div>
-              <div>
-                <dt>G3</dt>
-                <dd>
-                  <G3Detail gate={result.gates.g3} />
-                </dd>
-              </div>
-              <div>
-                <dt>G4</dt>
-                <dd>
-                  {result.gates.g4.pass ? "pass" : "fail"}
-                  {result.gates.g4.reason ? ` — ${result.gates.g4.reason}` : ""}
-                </dd>
-              </div>
-              <div>
-                <dt>Time</dt>
-                <dd>{seconds(result.timings_ms.total)} seconds</dd>
-              </div>
-              <div>
-                <dt>Model</dt>
-                <dd>{result.model}</dd>
-              </div>
-              <div>
-                <dt>Prompt version</dt>
-                <dd>{result.prompt_version}</dd>
-              </div>
-            </dl>
-          </details>
-        </article>
-      ) : null}
+                </ol>
+              </section>
+            ) : null}
+            <Details result={result} />
+          </article>
+        ) : null}
+      </main>
 
       <footer>
         <p>Past performance does not guarantee future results. Not investment advice.</p>

@@ -1,6 +1,7 @@
 import { render, screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { axe } from "vitest-axe"
 
 import App, { EXAMPLES } from "./App"
 import type { AskResponse } from "./types"
@@ -212,5 +213,92 @@ describe("ask screen", () => {
       "The fund database is temporarily unavailable. Please try again.",
     )
     expect(box).toHaveValue("What is the expense ratio of AGTHX?")
+  })
+})
+
+async function noViolations() {
+  document.documentElement.lang = "en"
+  document.title = "FundRAG"
+  // jsdom cannot measure color, and axe's contrast check needs a canvas.
+  const results = await axe(document.body, { rules: { "color-contrast": { enabled: false } } })
+  expect(results).toHaveNoViolations()
+}
+
+function ok(body: AskResponse): Response {
+  return { ok: true, status: 200, json: async () => body } as Response
+}
+
+describe("accessibility", () => {
+  it("has no axe violations when the page is empty", async () => {
+    render(<App />)
+    await noViolations()
+  })
+
+  it("has no axe violations on an answer with the details open", async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetch).mockResolvedValue(ok(answered))
+    render(<App />)
+    await user.type(screen.getByLabelText("Question"), "fees")
+    await user.click(screen.getByRole("button", { name: "Ask" }))
+    await user.click(screen.getByRole("button", { name: "Details" }))
+    expect(screen.getByRole("button", { name: "Details" })).toHaveAttribute("aria-expanded", "true")
+    await noViolations()
+  })
+
+  it("has no axe violations for insufficient evidence", async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetch).mockResolvedValue(ok(response("insufficient_evidence", [])))
+    render(<App />)
+    await user.type(screen.getByLabelText("Question"), "fees")
+    await user.click(screen.getByRole("button", { name: "Ask" }))
+    expect(screen.getByText("Insufficient evidence")).toBeInTheDocument()
+    await noViolations()
+  })
+
+  it("has no axe violations on a 503 error", async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetch).mockResolvedValue({
+      ok: false,
+      status: 503,
+      json: async () => ({
+        message: "The fund database is temporarily unavailable. Please try again.",
+      }),
+    } as Response)
+    render(<App />)
+    await user.type(screen.getByLabelText("Question"), "fees")
+    await user.click(screen.getByRole("button", { name: "Ask" }))
+    expect(screen.getByRole("alert")).toBeInTheDocument()
+    await noViolations()
+  })
+
+  it("submits from the keyboard and moves focus to the answer heading", async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetch).mockResolvedValue(ok(answered))
+    render(<App />)
+    await user.tab()
+    const box = screen.getByLabelText("Question")
+    expect(box).toHaveFocus()
+    await user.keyboard("What is the expense ratio of AGTHX?")
+    await user.keyboard("{Enter}")
+    expect(await screen.findByRole("heading", { name: "Answer" })).toHaveFocus()
+    expect(fetch).toHaveBeenCalledWith(
+      "http://localhost:8000/v1/ask",
+      expect.objectContaining({ body: JSON.stringify({ question: "What is the expense ratio of AGTHX?" }) }),
+    )
+  })
+
+  it("reaches an example question with the keyboard and submits it", async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetch).mockResolvedValue(ok(answered))
+    render(<App />)
+    await user.tab()
+    await user.tab()
+    expect(screen.getByRole("button", { name: EXAMPLES[0] })).toHaveFocus()
+    await user.keyboard("{Enter}")
+    expect(fetch).toHaveBeenCalledWith(
+      "http://localhost:8000/v1/ask",
+      expect.objectContaining({ body: JSON.stringify({ question: EXAMPLES[0] }) }),
+    )
+    expect(await screen.findByRole("heading", { name: "Answer" })).toHaveFocus()
   })
 })

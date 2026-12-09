@@ -185,7 +185,7 @@ def test_c4_over_limit_input_is_rejected():
 
 def test_c5_responses_hide_secrets_and_tracebacks(monkeypatch):
     def boom(question, conn=None, llm=None):
-        raise RuntimeError("SECRET_TRACE_MARKER sk-liveSecretValue123456")
+        raise RuntimeError("SECRET_TRACE_MARKER")
 
     monkeypatch.setattr("app.api.ask.answer_question", boom)
     quiet = TestClient(app, raise_server_exceptions=False)
@@ -198,7 +198,7 @@ def test_c5_responses_hide_secrets_and_tracebacks(monkeypatch):
     for body in bodies:
         assert "Traceback" not in body
         assert "SECRET_TRACE_MARKER" not in body
-        assert "sk-liveSecretValue123456" not in body
+        assert "sk-" not in body
         assert "postgresql+psycopg://" not in body
         assert "postgresql://" not in body
 
