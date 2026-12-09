@@ -4,7 +4,7 @@ from decimal import Decimal
 
 import pytest
 
-from app.ask import apply_gates, finish
+from app.ask import _judge_user, apply_gates, finish
 from app.llm import LLMResult, LLMUnavailable
 from app.nli import entailment, model_cached
 from app.router import MetricRequest, RouteDecision
@@ -264,6 +264,19 @@ def test_the_judge_keeps_supported_claims_and_drops_the_rest(monkeypatch):
     assert judge.calls[0]["attempts"] == 1
     assert "This passage is from the prospectus of Example Fund." in judge.calls[0]["user"]
     assert "The fund invests in foreign bonds." in judge.calls[0]["user"]
+
+
+def test_the_judge_is_told_the_passage_ticker():
+    passage = _passage(content="The Fund tracks the S&P 500 Index.")
+    passage["fund_name"] = "Vanguard 500 Index Fund"
+    passage["ticker"] = "VFIAX"
+    claim = _claim("VFIAX tracks the S&P 500 Index.", passage_ids=[1])
+    user = _judge_user([(0, claim)], [passage])
+    assert "This passage is from the prospectus of Vanguard 500 Index Fund (VFIAX)." in user
+    assert "The Fund tracks the S&P 500 Index." in user
+    bare = _passage(content="The Fund tracks the S&P 500 Index.")
+    assert "This passage is from the prospectus of Example Fund." in _judge_user([(0, claim)], [bare])
+    assert "()" not in _judge_user([(0, claim)], [bare])
 
 
 def test_the_question_is_not_in_the_judge_request(monkeypatch):

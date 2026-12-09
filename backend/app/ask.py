@@ -433,7 +433,8 @@ def _judge_user(cited: list[tuple[int, dict]], passages: list[dict]) -> str:
         for passage_id in claim.get("passage_ids") or []:
             row = by_id.get(int(passage_id)) or {}
             name = " ".join(str(row.get("fund_name") or "").split())
-            lines.append(f"This passage is from the prospectus of {name}.")
+            ticker = " ".join(str(row.get("ticker") or "").split())
+            lines.append(f"This passage is from the prospectus of {name}{f' ({ticker})' if ticker else ''}.")
             lines.append(row.get("content") or "")
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
