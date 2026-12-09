@@ -32,6 +32,12 @@ export interface AskResponse {
   gates: {
     g1: { kept: number; dropped: number }
     g2: { kept: number; dropped: number }
+    g3?: {
+      mode?: string
+      kept: number
+      dropped: number
+      drops?: { reason?: string }[]
+    }
     g4: { pass: boolean; reason: string }
   }
   timings_ms: { total?: number }

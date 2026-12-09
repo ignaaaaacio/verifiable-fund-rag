@@ -155,6 +155,30 @@ describe("ask screen", () => {
     expect(screen.getByText("Insufficient evidence")).toBeInTheDocument()
   })
 
+  it("lists a claim G3 dropped", async () => {
+    const user = userEvent.setup()
+    const body = response("answered", answered.claims)
+    body.gates.g3 = {
+      kept: 1,
+      dropped: 1,
+      drops: [{ reason: "the passage does not say this" }],
+    }
+    vi.mocked(fetch).mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => body,
+    } as Response)
+    render(<App />)
+    await user.type(screen.getByLabelText("Question"), "fees")
+    await user.click(screen.getByRole("button", { name: "Ask" }))
+    await user.click(screen.getByText("Details"))
+    expect(screen.getByText("kept 1, dropped 1")).toBeInTheDocument()
+    expect(screen.getByText("the passage does not say this")).toBeInTheDocument()
+    const labels = screen.getAllByRole("term").map((node) => node.textContent)
+    expect(labels.indexOf("G3")).toBe(labels.indexOf("G2") + 1)
+    expect(labels.indexOf("G4")).toBe(labels.indexOf("G3") + 1)
+  })
+
   it("shows the HTTP status when the API returns 500", async () => {
     const user = userEvent.setup()
     vi.mocked(fetch).mockResolvedValue({

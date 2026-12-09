@@ -38,6 +38,23 @@ function numbered(claims: Claim[]): { claims: { claim: Claim; marks: Mark[] }[];
   return { claims: marked, sources }
 }
 
+function G3Detail({ gate }: { gate: AskResponse["gates"]["g3"] }) {
+  if (!gate || gate.mode === "off") return "G3 off"
+  const drops = gate.drops ?? []
+  return (
+    <>
+      kept {gate.kept}, dropped {gate.dropped}
+      {drops.length > 0 ? (
+        <ul>
+          {drops.map((drop, index) => (
+            <li key={index}>{drop.reason}</li>
+          ))}
+        </ul>
+      ) : null}
+    </>
+  )
+}
+
 function filedLabel(filed: string | null | undefined): string | null {
   if (!filed) return null
   return `Filed ${filed.slice(0, 10)}`
@@ -257,6 +274,12 @@ export default function App() {
                 <dt>G2</dt>
                 <dd>
                   kept {result.gates.g2.kept}, dropped {result.gates.g2.dropped}
+                </dd>
+              </div>
+              <div>
+                <dt>G3</dt>
+                <dd>
+                  <G3Detail gate={result.gates.g3} />
                 </dd>
               </div>
               <div>
