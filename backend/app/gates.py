@@ -20,6 +20,8 @@ from app.costs import (
 
 PERIOD = re.compile(r"\b(\d+(?:\.\d+)?)\s*-?\s*years?\b", re.IGNORECASE)
 FEE_LABEL = re.compile(r"\b12b-?1\b", re.IGNORECASE)
+# Share-class and form labels such as R-6, F-2, A1, N-1A or 529-A are names, not amounts.
+CLASS_LABEL = re.compile(r"\b(?:529-?[A-Z]\b|[A-Z]{1,2}-?\d{1,2}[A-Z]?\b)", re.IGNORECASE)
 NUMBER = re.compile(
     r"(?P<dsign>-)?\$(?P<dwhole>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<dfrac>\d+))?"
     r"|(?P<psign>-)?(?P<pwhole>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<pfrac>\d+))?\s*%"
@@ -83,6 +85,7 @@ def extract_numbers(text: str) -> tuple[list[FoundNumber], list[int]]:
             years.append(int(value))
     stripped = PERIOD.sub(" ", text)
     stripped = FEE_LABEL.sub(" ", stripped)
+    stripped = CLASS_LABEL.sub(" ", stripped)
     found = []
     for match in NUMBER.finditer(stripped):
         if match.group("dwhole") is not None:
