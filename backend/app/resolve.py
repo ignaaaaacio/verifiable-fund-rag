@@ -45,18 +45,23 @@ class ShareClassRef:
     series_id: str | None = None
 
 
+def named_tickers(text: str, conn: Connection) -> list[ShareClassRef]:
+    """Share classes whose ticker is written in `text`. A class label is not a ticker."""
+    words = re.findall(r"[A-Za-z0-9]+", text or "")
+    return _by_ticker(conn, words)
+
+
 def resolve(text: str, conn: Connection) -> list[ShareClassRef]:
     """Share classes named in `text`. Unknown text returns an empty list."""
-    words = re.findall(r"[A-Za-z0-9]+", text or "")
-    by_ticker = _by_ticker(conn, words)
+    by_ticker = named_tickers(text, conn)
     if by_ticker:
         return by_ticker
+    words = re.findall(r"[A-Za-z0-9]+", text or "")
     kinds = _class_kinds(text or "")
     matched = _by_fund_name(conn, words)
     if matched:
         return _filter_classes(matched, kinds)
-    if kinds:
-        return _by_class_word(conn, kinds)
+    # "Class R6" alone is every R6 share class. Class words only filter a fund already named.
     return []
 
 
@@ -141,21 +146,6 @@ def name_tokens(words: list[str]) -> list[str]:
             continue
         tokens.append(word)
     return tokens
-
-
-def _by_class_word(conn: Connection, kinds: set[str]) -> list[ShareClassRef]:
-    rows = conn.execute(
-        text(
-            """
-            SELECT sc.class_id, sc.series_id, sc.ticker, sc.name AS class_name, sc.class_type,
-                   sc.is_main, funds.name AS fund_name
-            FROM share_classes sc
-            JOIN funds ON funds.series_id = sc.series_id
-            ORDER BY funds.name, sc.class_id
-            """
-        )
-    ).mappings()
-    return [_ref(row) for row in rows if _class_matches(row, kinds)]
 
 
 def _filter_classes(rows: list[dict], kinds: set[str]) -> list[ShareClassRef]:

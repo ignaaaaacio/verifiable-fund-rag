@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.ask import (
+    _facts,
     _passages,
     _resolve_all,
     apply_gates,
@@ -461,6 +462,7 @@ def test_a_class_label_does_not_pull_in_every_fund(monkeypatch):
             return [pimco, other]
         return [pimco]
 
+    monkeypatch.setattr("app.ask.named_tickers", lambda question, conn: [])
     monkeypatch.setattr("app.ask.resolve", fake_resolve)
     decision = RouteDecision(
         route="mixed",
@@ -473,6 +475,129 @@ def test_a_class_label_does_not_pull_in_every_fund(monkeypatch):
         None,
     )
     assert [ref.class_id for ref in refs] == ["C1"]
+    assert uncovered == []
+
+
+def test_an_expense_example_assumption_is_not_a_premise():
+    question = (
+        "In the prospectus expense example, what would a $10,000 investment in PRGFX "
+        "cost over 3 years, assuming a 5% annual return?"
+    )
+    year3 = {
+        "fact_id": 3,
+        "tag": "ExpenseExampleYear03",
+        "value": Decimal("211"),
+        "unit": "USD",
+        "class_id": "C1",
+        "dcml": 0,
+        "metrics": ["expense_example"],
+    }
+    year10 = {**year3, "fact_id": 10, "tag": "ExpenseExampleYear10", "value": Decimal("822")}
+    assert premise_claims(question, [year3, year10]) == []
+    decision = RouteDecision(route="number", metrics=[MetricRequest("expense_example")])
+    result = finish(
+        question,
+        decision,
+        [year3, year10],
+        [],
+        Scripted(data=_answer(_claim("The 3-year cost is $211.", fact_ids=[3]))),
+    )
+    assert result["status"] == "answered"
+    assert all(claim["kind"] != "correction" for claim in result["claims"])
+    assert "$211" in result["answer"]
+
+
+def test_the_dev_false_premises_are_still_corrected():
+    fee = {**_ratio("0.0060"), "fact_id": 2, "tag": "ManagementFeesOverAssets", "dcml": 4}
+    ratio = {**_ratio("0.0041"), "tag": "ExpensesOverAssets", "dcml": 4}
+    year10 = {
+        "fact_id": 10,
+        "tag": "ExpenseExampleYear10",
+        "value": Decimal("1888"),
+        "unit": "USD",
+        "class_id": "C1",
+        "dcml": 0,
+        "metrics": ["expense_example"],
+    }
+    cheaper = {**year10, "fact_id": 11, "value": Decimal("115")}
+    stated = [
+        ("MFS International Equity Fund (MIEJX) charges a 1.30% management fee. What is its total annual expense ratio?", [fee]),
+        ("The prospectus example shows BlackRock Technology Opportunities Fund (BGSAX) costing $3,398 over 10 years. What does it show for 5 years?", [year10]),
+        ("I read that Dodge & Cox Income Fund (DODIX) has an expense ratio of 1.21%. How much of that is the management fee?", [ratio]),
+        ("The prospectus example shows Vanguard Total International Stock Index Fund (VTIAX) costing $69 over 10 years. What does it show for 5 years?", [cheaper]),
+    ]
+    for question, facts in stated:
+        claims = premise_claims(question, facts)
+        assert claims and claims[0]["kind"] == "correction", question
+
+
+def test_a_ticker_pins_the_share_class_and_the_fee_passes_g2(monkeypatch):
+    specs = {
+        "LDLVX": ("C000156628", "Class R6", "0.0025", "ManagementFeesOverAssets", "management_fee", "The management fee is 0.25%."),
+        "CGFAX": ("C000025073", "Class 529-A", "0.0062", "ExpensesOverAssets", "expense_ratio", "The expense ratio is 0.62%."),
+        "CAIFX": ("C000068596", "Class F-2", "0.0037", "ExpensesOverAssets", "expense_ratio", "The expense ratio is 0.37%."),
+    }
+
+    def fake_tickers(question, conn):
+        for ticker, (class_id, class_name, *_rest) in specs.items():
+            if ticker in question:
+                return [ShareClassRef(class_id, ticker, "Fund", class_name, False, "S1")]
+        return []
+
+    def fail_resolve(mention, conn):
+        raise AssertionError(mention)
+
+    monkeypatch.setattr("app.ask.named_tickers", fake_tickers)
+    monkeypatch.setattr("app.ask.resolve", fail_resolve)
+
+    def fake_template(conn, name, **params):
+        for _ticker, (class_id, _class_name, value, tag, template, _text) in specs.items():
+            if params.get("class_id") == class_id and name == template:
+                return [{"fact_id": 1, "tag": tag, "value": Decimal(value), "unit": "pure", "class_id": class_id, "dcml": 4}]
+        return []
+
+    monkeypatch.setattr("app.ask.execute_template", fake_template)
+    for ticker, (class_id, class_name, _value, _tag, template, claim) in specs.items():
+        question = f"What fee does {class_name} ({ticker}) charge?"
+        decision = RouteDecision(
+            route="number",
+            fund_mentions=["Fund", class_name, ticker],
+            metrics=[MetricRequest(template)],
+        )
+        refs, uncovered = _resolve_all(question, decision, None)
+        assert [ref.class_id for ref in refs] == [class_id]
+        assert uncovered == []
+        facts = _facts(None, refs, decision)
+        assert facts
+        assert {fact["class_id"] for fact in facts} == {class_id}
+        assert {fact["ticker"] for fact in facts} == {ticker}
+        result = finish(question, decision, facts, [], Scripted(data=_answer(_claim(claim, fact_ids=[1]))))
+        assert result["status"] == "answered"
+        assert result["gates"]["g2"]["dropped"] == 0
+
+
+def test_class_words_filter_the_named_fund_only(monkeypatch):
+    calls = []
+
+    def fake_resolve(mention, conn):
+        calls.append(mention)
+        if "Lord Abbett" in mention and "R6" in mention:
+            return [ShareClassRef("C1", "LDLVX", "Lord Abbett Short Duration Income Fund", "Class R6", False, "S1")]
+        return [ShareClassRef(f"C{index}", f"T{index}", "Other", "Class R6", False, f"S{index}") for index in range(3)]
+
+    monkeypatch.setattr("app.ask.named_tickers", lambda question, conn: [])
+    monkeypatch.setattr("app.ask.resolve", fake_resolve)
+    refs, uncovered = _resolve_all(
+        "What is the expense ratio of Lord Abbett Short Duration Income Fund Class R6?",
+        RouteDecision(
+            route="number",
+            fund_mentions=["Lord Abbett Short Duration Income Fund", "Class R6"],
+            metrics=[MetricRequest("expense_ratio")],
+        ),
+        None,
+    )
+    assert calls == ["Lord Abbett Short Duration Income Fund R6"]
+    assert [ref.ticker for ref in refs] == ["LDLVX"]
     assert uncovered == []
 
 

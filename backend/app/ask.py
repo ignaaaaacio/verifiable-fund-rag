@@ -18,7 +18,7 @@ from app.gates import extract_numbers, g2_check
 from app.nli import clean_hypothesis, entailment_batch, prefix_premise, premise_windows, sentences
 from app.llm import LLMUnavailable, OpenAIClient, reasoning_label
 from app.prompts import PROMPT_VERSION, load_prompt
-from app.resolve import STOP, ShareClassRef, resolve
+from app.resolve import STOP, ShareClassRef, _class_kinds, named_tickers, resolve
 from app.router import MetricRequest, RouteDecision, route_question
 from app.search import hybrid_search
 from app.templates import execute_template
@@ -632,15 +632,43 @@ _EXAMPLE_TAG = {
 }
 
 
+_ASSUMPTION = re.compile(r"\b(investments?|invested|invest|hypothetical|assuming)\b", re.IGNORECASE)
+_RETURN = re.compile(r"\breturns?\b", re.IGNORECASE)
+
+
+def _near(text: str, match: re.Match, pattern: re.Pattern) -> bool:
+    window = text[max(0, match.start() - 24) : match.end() + 24]
+    return pattern.search(window) is not None
+
+
+def _assumed_amount(question: str, match: re.Match) -> bool:
+    """$10,000 in "a $10,000 investment" is the example's assumption, not a claimed cost."""
+    return _near(question, match, _ASSUMPTION)
+
+
+def _assumed_return(question: str, match: re.Match) -> bool:
+    """5% in an expense-example question is the example's return assumption."""
+    lowered = (question or "").lower()
+    if "expense example" not in lowered and "prospectus example" not in lowered:
+        return False
+    if "assum" not in lowered and "annual return" not in lowered:
+        return False
+    return _near(question, match, _RETURN)
+
+
 def _stated_figures(question: str) -> list[_Stated]:
     figures = []
     for match in _DOLLAR.finditer(question or ""):
+        if _assumed_amount(question, match):
+            continue
         sentence = _sentence(question, match.start(), match.end())
         years = _horizon(sentence)
         tag = _EXAMPLE_TAG.get(years or 10, "ExpenseExampleYear10")
         label = f"{years or 10}-year expense example"
         figures.append(_Stated(match.group(0), _amount(match), tag, label))
     for match in _PERCENT.finditer(question or ""):
+        if _assumed_return(question, match):
+            continue
         sentence = _sentence(question, match.start(), match.end())
         tag, label = _percent_kind(sentence)
         if not tag:
@@ -782,16 +810,24 @@ def _run(question: str, conn: Connection, llm, started: float) -> dict:
 
 
 def _resolve_all(question: str, decision: RouteDecision, conn: Connection) -> tuple[list[ShareClassRef], list[str]]:
+    # A ticker pins the share class. "Class R6" must not add every R6 fund beside it.
+    pinned = named_tickers(question, conn)
+    if pinned:
+        return pinned, []
     mentions = decision.fund_mentions or [question]
-    # "Class A" alone matches every Class A share class. Keep mentions that name a fund.
+    # "Class A" or "Class R6" alone is not a fund. Keep mentions that name one.
     named = [mention for mention in mentions if _names_a_fund(mention)]
     if not named and question.strip():
         named = [question]
+    kinds = _class_kinds(question)
     refs: list[ShareClassRef] = []
     uncovered = []
     seen: set[str] = set()
     for mention in named:
-        found = resolve(mention, conn)
+        probe = mention
+        if kinds and not _class_kinds(mention):
+            probe = f"{mention} {' '.join(sorted(kinds))}"
+        found = resolve(probe, conn)
         if not found:
             if _names_a_fund(mention):
                 uncovered.append(mention)
@@ -848,9 +884,16 @@ def _objective_only(text: str) -> bool:
     return not re.search(r"\b(risks?|invest|invests|investing|strategy|strategies)\b", lowered)
 
 
+_CLASS_TOKEN = {"r6", "f2", "f3", "529", "529a", "admiral", "investor", "institutional"}
+
+
 def _names_a_fund(mention: str) -> bool:
-    words = re.findall(r"[A-Za-z0-9]+", mention or "")
-    return any(word.lower() not in STOP for word in words)
+    for word in re.findall(r"[A-Za-z0-9]+", mention or ""):
+        token = word.lower()
+        if token in STOP or token.isdigit() or token in _CLASS_TOKEN or len(token) == 1:
+            continue
+        return True
+    return False
 
 
 def _facts(conn: Connection, refs: list[ShareClassRef], decision: RouteDecision) -> list[dict]:

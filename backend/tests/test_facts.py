@@ -445,8 +445,7 @@ def test_resolver_ticker_fund_name_class_and_unknown(seeded):
         assert [row.class_id for row in resolve("Growth Fund of America", conn)] == [AGTHX]
         assert [row.ticker for row in resolve("Growth Fund of America Class C", conn)] == ["GFACX"]
         assert [row.ticker for row in resolve("Vanguard 500", conn)] == ["VTSAX"]
-        class_c = resolve("Class C", conn)
-        assert [row.ticker for row in class_c] == ["GFACX"]
+        assert resolve("Class C", conn) == []
         assert resolve("Zzyzx Special Situations", conn) == []
 
 
