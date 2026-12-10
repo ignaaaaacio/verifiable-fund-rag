@@ -65,6 +65,8 @@ def _check_claim(claim: dict, by_id: dict) -> list[str]:
     for index, number in enumerate(numbers):
         if index in explained:
             continue
+        if _is_example_assumption(number, cited):
+            continue
         if any(_matches(number, fact) for fact in cited):
             continue
         if _can_recompute(cited, years):
@@ -74,6 +76,16 @@ def _check_claim(claim: dict, by_id: dict) -> list[str]:
         else:
             reasons.append(f"{number.raw} does not equal a cited fact")
     return reasons
+
+
+def _is_example_assumption(number: FoundNumber, cited: list[dict]) -> bool:
+    """Form N-1A fixes the expense example at $10,000 invested and a 5% yearly return.
+    Restating those assumptions next to a cited example cost is not a new figure."""
+    if not any(str(fact.get("tag", "")).startswith("ExpenseExample") for fact in cited):
+        return False
+    if number.kind == "dollar" and number.value == 10000:
+        return True
+    return number.kind == "percent" and number.value == 5
 
 
 def extract_numbers(text: str) -> tuple[list[FoundNumber], list[int]]:
