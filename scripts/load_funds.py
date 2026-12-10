@@ -820,6 +820,7 @@ def apply_migrations(conn) -> None:
     _execute_script(conn, ROOT / "db" / "migrations" / "001_init.sql")
     _execute_script(conn, ROOT / "db" / "migrations" / "002_loader.sql")
     _execute_script(conn, ROOT / "db" / "migrations" / "003_fact_precision.sql")
+    _execute_script(conn, ROOT / "db" / "migrations" / "004_enable_rls.sql")
 
 
 def write_database(url: str, loaded: dict) -> None:

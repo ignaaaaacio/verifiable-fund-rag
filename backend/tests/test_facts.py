@@ -304,7 +304,7 @@ def _local_test_url() -> str:
 
 
 def _apply(conn) -> None:
-    for name in ("001_init.sql", "002_loader.sql", "003_fact_precision.sql"):
+    for name in ("001_init.sql", "002_loader.sql", "003_fact_precision.sql", "004_enable_rls.sql"):
         raw = (ROOT / "db" / "migrations" / name).read_text(encoding="utf-8")
         kept = [line for line in raw.splitlines() if not line.strip().startswith("--")]
         for statement in "\n".join(kept).split(";"):
