@@ -79,6 +79,11 @@ describe("ask screen", () => {
     }
   })
 
+  it("links to the project page", () => {
+    render(<App />)
+    expect(screen.getByRole("link", { name: "About this project" })).toHaveAttribute("href", "/project/")
+  })
+
   it("submits the question to the API", async () => {
     const user = userEvent.setup()
     vi.mocked(fetch).mockResolvedValue({
@@ -276,6 +281,8 @@ describe("accessibility", () => {
     vi.mocked(fetch).mockResolvedValue(ok(answered))
     render(<App />)
     await user.tab()
+    expect(screen.getByRole("link", { name: "About this project" })).toHaveFocus()
+    await user.tab()
     const box = screen.getByLabelText("Question")
     expect(box).toHaveFocus()
     await user.keyboard("What is the expense ratio of AGTHX?")
@@ -291,6 +298,7 @@ describe("accessibility", () => {
     const user = userEvent.setup()
     vi.mocked(fetch).mockResolvedValue(ok(answered))
     render(<App />)
+    await user.tab()
     await user.tab()
     await user.tab()
     expect(screen.getByRole("button", { name: EXAMPLES[0] })).toHaveFocus()

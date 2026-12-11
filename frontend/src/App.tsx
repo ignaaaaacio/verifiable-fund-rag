@@ -231,7 +231,12 @@ export default function App() {
   return (
     <div className="page">
       <header>
-        <h1>FundRAG</h1>
+        <div className="header-row">
+          <h1>FundRAG</h1>
+          <a className="about-link" href="/project/">
+            About this project
+          </a>
+        </div>
         <p>Answers about mutual fund fees, returns and risks, cited to SEC filings.</p>
       </header>
 

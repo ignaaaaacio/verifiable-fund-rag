@@ -40,6 +40,25 @@ header p {
   color: #3d3d3d;
 }
 
+.header-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+}
+
+.about-link {
+  color: #1f3864;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.about-link:hover {
+  color: #2b4c86;
+}
+
 label {
   display: block;
   margin-bottom: 0.4rem;
