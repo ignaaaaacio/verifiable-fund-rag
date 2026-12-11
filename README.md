@@ -7,6 +7,92 @@ FundRAG answers questions about mutual fund fees, returns and risks using SEC pr
 Every answer cites the filing it came from, and four checks (gates) block answers that are
 not supported by the evidence. G3 drops a text claim when its cited passages do not support it.
 
+The code at tag `v1.1.2` is the version described here. `CHANGELOG.md` records each tag.
+
+## Results
+
+The Official column is the single run at tag `v1.0-eval`; the FundQA-Auto figure marked post-hoc was measured later at `v1.1.2` and does not replace that run.
+
+| Objective | Target | Official (v1.0-eval) |
+|---|---|---|
+| Router accuracy | ≥ 90% | 99/104 (95.2%) |
+| Recall@5, text/mixed | ≥ 80% | 29/35 (82.9%) |
+| Exact numbers, 39 test questions | ≥ 95% | 38/39 (97.4%) |
+| Exact numbers, FundQA-Auto | ≥ 95% | 368/430 (85.6%); post-hoc v1.1.2: 421/430 (97.9%) |
+| Fabricated citations | 0 | 0 |
+| Unanswerable declined | ≥ 90% | 19/20 (95.0%) |
+| Answerable wrongly declined | ≤ 10% | 6/84 (7.1%) |
+| Claims supported, manual audit | ≥ 90% | 48/50 (96.0%) |
+| False premises corrected | ≥ 8/10 | 4/10 |
+| Errors at 20 users | < 1% | 0/200 and 1/200 |
+| Under 10 s at 20 users | ≥ 95% | 93.0% and 88.5% |
+
+Aggregate tables, including the baseline comparison and both load tests, are in [`docs/results/final_summary.md`](docs/results/final_summary.md).
+
+## Versions
+
+- `v1.0-eval`: official evaluation
+- `v1.1`: premise check and share-class pinning
+- `v1.1.1`: G2 ignores class labels
+- `v1.1.2`: G2 accepts the expense example's assumptions
+
+## Links
+
+- Live demo: https://verifiable-fund-rag.vercel.app
+- Project page: https://verifiable-fund-rag.vercel.app/project/
+- API: https://fundrag-api.onrender.com
+- Decision records: [ADR 0001](docs/decisions/0001-stack-and-hosting.md), [ADR 0002](docs/decisions/0002-fund-selection.md), [ADR 0003](docs/decisions/0003-cost-example-convention.md), [ADR 0004](docs/decisions/0004-g3-llm-judge.md)
+- Architecture: [`docs/architecture.md`](docs/architecture.md). Test plan: [`docs/test-plan.md`](docs/test-plan.md).
+
+## Reproduce the evaluation
+
+The locked question files `data/fundqa_test.csv` and `data/fundqa_auto.csv` are private. They are not in this repository. Only their checksums are: `eval/fundqa_test.sha256` and `eval/fundqa_auto.sha256`. A `--final` run refuses to start unless the file's SHA-256 matches the checksum, and it refuses to overwrite an existing `reports/final_<system>.*`.
+
+Development questions are in the repo. From the repository root, with `backend/.venv` installed and `DATABASE_URL` set:
+
+```bash
+backend/.venv/bin/python eval/run_dev.py
+backend/.venv/bin/python eval/run_dev.py --system llm_only
+backend/.venv/bin/python eval/run_dev.py --system naive_rag
+backend/.venv/bin/python eval/compare_runs.py \
+  reports/dev_results.csv reports/dev_llm_only.csv reports/dev_naive_rag.csv
+```
+
+Official and post-hoc runs, when you have the private files:
+
+```bash
+backend/.venv/bin/python eval/run_dev.py --system full \
+  --questions data/fundqa_test.csv --final --checksum eval/fundqa_test.sha256
+backend/.venv/bin/python eval/run_dev.py --system llm_only \
+  --questions data/fundqa_test.csv --final --checksum eval/fundqa_test.sha256
+backend/.venv/bin/python eval/run_dev.py --system naive_rag \
+  --questions data/fundqa_test.csv --final --checksum eval/fundqa_test.sha256
+backend/.venv/bin/python eval/compare_runs.py \
+  reports/final_full.csv reports/final_llm_only.csv reports/final_naive_rag.csv \
+  --out reports/compare_final.md
+
+backend/.venv/bin/python eval/run_dev.py --system full \
+  --questions data/fundqa_auto.csv --final --checksum eval/fundqa_auto.sha256
+```
+
+`eval/run_final.sh data/fundqa_test.csv eval/fundqa_test.sha256` runs the three systems and the comparison.
+
+Load test and fallback check:
+
+```bash
+python3 scripts/load_test.py --api https://fundrag-api.onrender.com --users 20 --per-user 10 --think 1-3
+python3 scripts/fallback_check.py
+```
+
+The load test draws questions from `eval/fundqa_dev.csv` only. The fallback check calls the pipeline in-process with an invalid API key and writes `reports/fallback_check.md`.
+
+## Known limitations
+
+- The premise check covers fee figures only.
+- Questions about a past year are not declined.
+- "Index 500" in a fund name is read as a number by G2.
+- Compare, Record, and rate limiting were not built.
+
 ## Status
 
 | Milestone | State |
@@ -14,11 +100,12 @@ not supported by the evidence. G3 drops a text claim when its cited passages do 
 | Scaffold (API, DB schema, CI) | done |
 | M0 data check (SEC release inspected, OEF taxonomy confirmed) | done |
 | M1 data loaded (100 funds, 213 share classes, 73 filings, 5,751 facts, 2,262 passages) | done |
-| M2 FundQA-150 drafted (45 dev, 105 test) | expert sign-off pending |
+| M2 FundQA-150 locked (45 dev, 104 test) | done |
 | M3 MVP: hybrid search, 18 SQL templates, cost check, gates G1/G2/G4, `/v1/ask`, Ask screen | done |
-| M4 G3, Compare, Record, audit log, rate limiting, hosting, project web page | next |
-| M5 evaluation on the locked test set | pending |
-| M6 final report and demo | pending |
+| M4 G3, audit log, hosting, project page | done |
+| Compare, Record, rate limiting | not built |
+| M5 evaluation at `v1.0-eval`, post-hoc fixes through `v1.1.2` | done |
+| Expert blind review | pending |
 
 ## Repository layout
 
@@ -27,11 +114,11 @@ backend/            FastAPI app (Python 3.12)
   app/              search, resolve, templates, costs, gates, llm, router, ask, prompts
   app/api/          REST routes under /v1
   tests/            pytest
-db/migrations/      001_init.sql, 002_loader.sql, 003_fact_precision.sql
+db/migrations/      001_init.sql through 004_enable_rls.sql
 scripts/            sec_spike, coverage, select_funds, load_funds, embed_passages, check_examples, smoke_hosted
 eval/               fund universe CSVs, fundqa_dev.csv, run_dev.py
 frontend/           React + Vite Ask screen
-docs/decisions/     architecture decision records (ADRs)
+docs/               architecture, test plan, decision records, results
 ```
 
 ## Run the backend locally
@@ -68,8 +155,8 @@ Then open http://localhost:5173.
 ## Set up the database (Supabase)
 
 1. Create a Supabase project.
-2. In the SQL editor, run `db/migrations/001_init.sql`, `002_loader.sql`, and
-   `003_fact_precision.sql` in that order. The first script enables `vector`.
+2. In the SQL editor, run `db/migrations/001_init.sql`, `002_loader.sql`,
+   `003_fact_precision.sql`, and `004_enable_rls.sql` in that order. The first script enables `vector`.
 3. Copy the **Session pooler** connection string into `DATABASE_URL` in `backend/.env`.
    In Supabase choose Connect, then Session pooler: host `*.pooler.supabase.com`, port 5432,
    and the `postgresql+psycopg://` prefix. The direct host `db.<project>.supabase.co` is
@@ -120,9 +207,8 @@ python3 eval/run_dev.py
 
 ## Hosted demo
 
-The two public URLs are filled in after the first deploy. Leave the placeholders until then:
-
 - Ask screen: https://verifiable-fund-rag.vercel.app
+- Project page: https://verifiable-fund-rag.vercel.app/project/
 - API: https://fundrag-api.onrender.com
 
 ### Render (API)
