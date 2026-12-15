@@ -14,7 +14,7 @@
   html{scroll-behavior:smooth}
   body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:var(--ink);background:var(--bg);line-height:1.6;font-size:17px}
   a{color:var(--navy-2)}
-  a:focus-visible,button:focus-visible{outline:3px solid #f2b400;outline-offset:2px}
+  a:focus-visible,button:focus-visible,iframe:focus-visible{outline:3px solid #f2b400;outline-offset:2px}
   .wrap{max-width:1040px;margin:0 auto;padding:0 24px}
   header.top{background:var(--navy);color:#fff}
   header.top nav{display:flex;flex-wrap:wrap;gap:6px 22px;padding:14px 0;font-size:15px}
@@ -67,6 +67,10 @@
   .links li{padding:12px 0;border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
   .links li:first-child{border-top:none}
   .links .soon{color:var(--muted);font-size:15px}
+  .links li.stack{flex-direction:column;align-items:stretch}
+  .links h3{margin:0;font-size:18px;font-weight:600}
+  .video{position:relative;width:100%;aspect-ratio:16/9;background:var(--navy);border-radius:8px;overflow:hidden}
+  .video iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
   footer{background:var(--soft);padding:28px 0;font-size:14px;color:var(--muted)}
   @media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 </style>
@@ -248,9 +252,23 @@
     <ul class="links">
       <li><a href="https://verifiable-fund-rag.vercel.app">Live demo: the Ask screen</a><span class="soon">Try "What is the expense ratio of AGTHX?"</span></li>
       <li><a href="https://github.com/ignaaaaacio/verifiable-fund-rag">Source code, decision records and test suite</a><span class="soon">MIT license</span></li>
-      <li><a href="final-report.pdf">Final report (PDF)</a><span class="soon">December 2026</span></li>
-      <li><span>Presentation slides</span><span class="soon">Coming soon</span></li>
-      <li><span>Elevator pitch video</span><span class="soon">Coming soon</span></li>
+      <li><a href="/project/final-report.pdf">Final report (PDF)</a><span class="soon">December 2026</span></li>
+      <li>
+        <a href="/project/slides.pptx">Final presentation slides (PowerPoint)</a>
+        <a href="/project/slides.pdf">Final presentation slides (PDF)</a>
+      </li>
+      <li class="stack" id="elevator-pitch">
+        <h3>Elevator pitch video</h3>
+        <div class="video">
+          <iframe
+            src="https://www.youtube-nocookie.com/embed/peqiBynUjNg"
+            title="FundRAG elevator pitch video"
+            loading="lazy"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+            allowfullscreen></iframe>
+        </div>
+        <a href="https://youtu.be/peqiBynUjNg">FundRAG elevator pitch on YouTube</a>
+      </li>
       <li><span>Recorded final presentation</span><span class="soon">Coming soon</span></li>
       <li><span>Poster</span><span class="soon">Coming soon</span></li>
     </ul>
