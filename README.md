@@ -43,6 +43,7 @@ Aggregate tables, including the baseline comparison and both load tests, are in 
 - API: https://fundrag-api.onrender.com
 - Decision records: [ADR 0001](docs/decisions/0001-stack-and-hosting.md), [ADR 0002](docs/decisions/0002-fund-selection.md), [ADR 0003](docs/decisions/0003-cost-example-convention.md), [ADR 0004](docs/decisions/0004-g3-llm-judge.md)
 - Architecture: [`docs/architecture.md`](docs/architecture.md). Test plan: [`docs/test-plan.md`](docs/test-plan.md).
+- SEC Data Set: Mutual Fund Prospectus Risk/Return Summary Data Sets: https://www.sec.gov/data-research/sec-markets-data/mutual-fund-prospectus-riskreturn-summary-data-sets
 
 ## Reproduce the evaluation
 
